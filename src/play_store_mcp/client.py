@@ -71,6 +71,7 @@ from play_store_mcp.models import (
     SystemApkVariant,
     TesterInfo,
     TrackInfo,
+    TrackReleaseSummary,
     User,
     ValidationResult,
     VoidedPurchase,
@@ -183,7 +184,60 @@ def _parse_review(review_data: dict[str, Any]) -> Review | None:
         developer_reply_time=(
             _parse_timestamp(dev_comment.get("lastModified")) if dev_comment else None
         ),
+        original_text=user_comment.get("originalText"),
+        thumbs_up_count=user_comment.get("thumbsUpCount"),
+        thumbs_down_count=user_comment.get("thumbsDownCount"),
+        device_metadata=user_comment.get("deviceMetadata"),
     )
+
+
+def _review_matches(
+    review: Review,
+    *,
+    min_stars: int | None,
+    max_stars: int | None,
+    version_code: int | None,
+    unreplied_only: bool,
+) -> bool:
+    """Client-side review filters (reviews.list has no server-side filtering)."""
+    if min_stars is not None and review.star_rating < min_stars:
+        return False
+    if max_stars is not None and review.star_rating > max_stars:
+        return False
+    if version_code is not None and review.app_version_code != version_code:
+        return False
+    return not (unreplied_only and review.developer_reply)
+
+
+# Package names are placed unescaped in resource paths.
+_PACKAGE_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
+
+
+def _unsafe_track_name_reason(track: str) -> str | None:
+    """Why ``track`` is unsafe to place in a resource path, or None if it is fine."""
+    if not track or not track.strip():
+        return "it is empty"
+    if track in {".", ".."}:
+        return "it is a dot segment"
+    if any(ch in track for ch in "/?#%"):
+        return "it contains /, ?, # or %"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in track):
+        return "it contains a control character"
+    return None
+
+
+def _validate_package_name(package_name: str) -> None:
+    if not _PACKAGE_NAME_PATTERN.fullmatch(package_name):
+        raise PlayStoreClientError(
+            f"Invalid package name {package_name!r}: expected dot-separated segments "
+            "that start with a letter (e.g. com.example.app)"
+        )
+
+
+def _validate_track_name(track: str) -> None:
+    reason = _unsafe_track_name_reason(track)
+    if reason:
+        raise PlayStoreClientError(f"Invalid track name {track!r}: {reason}")
 
 
 def _timeout_from_env(env_var: str, default: float) -> float:
@@ -1213,22 +1267,128 @@ class PlayStoreClient:
     # Reviews API
     # =========================================================================
 
+    def list_track_releases(self, package_name: str, track: str) -> list[TrackReleaseSummary]:
+        """List a track's releases with their review (lifecycle) state.
+
+        Ported from lusky3/play-store-mcp (MIT). Wraps
+        ``applications.tracks.releases.list``: Google returns at most 20
+        releases and omits obsolete ones. Needs no edit.
+        """
+        _validate_package_name(package_name)
+        _validate_track_name(track)
+        self._logger.info("Listing track releases", package_name=package_name, track=track)
+        service = self._get_service()
+        try:
+            result = self._execute(
+                service.applications()
+                .tracks()
+                .releases()
+                .list(parent=f"applications/{package_name}/tracks/{track}")
+            )
+        except HttpError as e:
+            self._logger.exception("Failed to list track releases", error=str(e))
+            raise PlayStoreClientError(f"Failed to list track releases: {e.reason}") from e
+
+        def _state(raw: str | None) -> str | None:
+            if not raw:
+                return None
+            return raw.removeprefix("RELEASE_LIFECYCLE_STATE_")
+
+        return [
+            TrackReleaseSummary(
+                release_name=item.get("releaseName"),
+                track=item.get("track"),
+                lifecycle_state=_state(item.get("releaseLifecycleState")),
+                active_artifacts=item.get("activeArtifacts", []),
+            )
+            for item in result.get("releases", [])
+        ]
+
+    def get_country_availability(self, package_name: str, track: str) -> dict[str, Any]:
+        """Return the countries a track is available in (edits.countryavailability.get).
+
+        Opens a throwaway edit and deletes it afterwards; nothing is committed.
+        """
+        _validate_package_name(package_name)
+        _validate_track_name(track)
+        edit_id = self._create_edit(package_name)
+        service = self._get_service()
+        try:
+            result: dict[str, Any] = self._execute(
+                service.edits()
+                .countryavailability()
+                .get(packageName=package_name, editId=edit_id, track=track)
+            )
+            return result
+        except HttpError as e:
+            self._logger.exception("Failed to get country availability", error=str(e))
+            raise PlayStoreClientError(f"Failed to get country availability: {e.reason}") from e
+        finally:
+            self._delete_edit(package_name, edit_id)
+
+    def convert_region_prices(
+        self,
+        package_name: str,
+        currency_code: str,
+        units: int,
+        nanos: int = 0,
+        product_tax_category_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Convert a price to every region's local price (monetization.convertRegionPrices).
+
+        A pure calculation: POST, but nothing is created or changed in Play.
+        """
+        _validate_package_name(package_name)
+        body: dict[str, Any] = {
+            "price": {"currencyCode": currency_code, "units": str(units), "nanos": nanos}
+        }
+        if product_tax_category_code:
+            body["productTaxCategoryCode"] = product_tax_category_code
+        service = self._get_service()
+        try:
+            converted: dict[str, Any] = self._execute(
+                service.monetization().convertRegionPrices(packageName=package_name, body=body)
+            )
+            return converted
+        except HttpError as e:
+            self._logger.exception("Failed to convert region prices", error=str(e))
+            raise PlayStoreClientError(f"Failed to convert region prices: {e.reason}") from e
+
     def get_reviews(
         self,
         package_name: str,
         max_results: int = 100,
         translation_language: str | None = None,
+        *,
+        min_stars: int | None = None,
+        max_stars: int | None = None,
+        version_code: int | None = None,
+        unreplied_only: bool = False,
     ) -> list[Review]:
         """Get app reviews.
 
+        reviews.list only returns reviews created or modified in the last
+        week, only those with a text comment, and is quota-limited (200 GET
+        requests per hour per app for reviews). Older reviews are only in the
+        GCS bulk reports. The filters are applied client-side while paging.
+
         Args:
             package_name: App package name.
-            max_results: Maximum number of reviews to return.
+            max_results: Maximum number of reviews to return (after filtering).
             translation_language: Language to translate reviews to.
+            min_stars: Only reviews with at least this many stars.
+            max_stars: Only reviews with at most this many stars.
+            version_code: Only reviews left on this app version code.
+            unreplied_only: Only reviews without a developer reply.
 
         Returns:
             List of reviews.
         """
+        for label, stars in (("min_stars", min_stars), ("max_stars", max_stars)):
+            if stars is not None and not 1 <= stars <= 5:
+                raise PlayStoreClientError(f"{label} must be between 1 and 5, got {stars}")
+        if min_stars is not None and max_stars is not None and min_stars > max_stars:
+            raise PlayStoreClientError(f"min_stars {min_stars} > max_stars {max_stars}")
         self._logger.info(
             "Fetching reviews",
             package_name=package_name,
@@ -1240,7 +1400,13 @@ class PlayStoreClient:
             reviews: list[Review] = []
             # reviews.list paginates via tokenPagination.nextPageToken and caps
             # each page at ~100; loop until max_results collected (or exhausted).
-            per_page = min(max_results, 100)
+            filtering = (
+                min_stars is not None
+                or max_stars is not None
+                or version_code is not None
+                or unreplied_only
+            )
+            per_page = 100 if filtering else min(max_results, 100)
             token: str | None = None
             while len(reviews) < max_results:
                 kwargs: dict[str, Any] = {"packageName": package_name, "maxResults": per_page}
@@ -1251,7 +1417,13 @@ class PlayStoreClient:
                 result = self._execute(service.reviews().list(**kwargs))
                 for review_data in result.get("reviews", []):
                     review = _parse_review(review_data)
-                    if review is not None:
+                    if review is not None and _review_matches(
+                        review,
+                        min_stars=min_stars,
+                        max_stars=max_stars,
+                        version_code=version_code,
+                        unreplied_only=unreplied_only,
+                    ):
                         reviews.append(review)
                 token = result.get("tokenPagination", {}).get("nextPageToken")
                 if not token:

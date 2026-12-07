@@ -355,6 +355,10 @@ class TestReviewsTools:
             package_name="com.example.app",
             max_results=50,
             translation_language=None,
+            min_stars=None,
+            max_stars=None,
+            version_code=None,
+            unreplied_only=False,
         )
         assert len(result) == 1
         assert result[0]["star_rating"] == 5
@@ -370,6 +374,10 @@ class TestReviewsTools:
             package_name="com.example.app",
             max_results=10,
             translation_language="es",
+            min_stars=None,
+            max_stars=None,
+            version_code=None,
+            unreplied_only=False,
         )
 
     def test_get_reviews_caps_at_100(self, mock_client: MagicMock) -> None:
@@ -382,6 +390,10 @@ class TestReviewsTools:
             package_name="com.example.app",
             max_results=100,
             translation_language=None,
+            min_stars=None,
+            max_stars=None,
+            version_code=None,
+            unreplied_only=False,
         )
 
     def test_reply_to_review(self, mock_client: MagicMock) -> None:

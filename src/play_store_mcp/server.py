@@ -10,9 +10,11 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 from contextlib import asynccontextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -543,6 +545,93 @@ def get_releases(package_name: str) -> list[dict[str, Any]]:
     return [track.model_dump() for track in tracks]
 
 
+@mcp.tool(annotations=_READ_TOOL)
+def list_track_releases(package_name: str, track: str) -> list[dict[str, Any]]:
+    """List a track's releases with their review state.
+
+    Shows whether a release is DRAFT, NOT_SENT_FOR_REVIEW, IN_REVIEW,
+    APPROVED_NOT_PUBLISHED, NOT_APPROVED or PUBLISHED. Google returns at most
+    20 releases and omits obsolete ones. Needs no edit. Ported from
+    lusky3/play-store-mcp (MIT).
+
+    Args:
+        package_name: App package name
+        track: Track name (e.g. production, beta, internal, or a custom track)
+
+    Returns:
+        Release summaries with name, track, lifecycle state and active artifacts
+    """
+    client = get_client_from_context()
+    return [r.model_dump() for r in client.list_track_releases(package_name, track)]
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_country_availability(package_name: str, track: str = "production") -> dict[str, Any]:
+    """Get the countries/regions a track is available in.
+
+    Uses a temporary edit that is deleted afterwards (nothing is committed).
+
+    Args:
+        package_name: App package name
+        track: Track name (default: production)
+
+    Returns:
+        countries (regionCode list), restOfWorld and syncWithProduction flags
+    """
+    client = get_client_from_context()
+    return client.get_country_availability(package_name, track)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def convert_region_prices(
+    package_name: str,
+    price: str,
+    currency_code: str,
+    product_tax_category_code: str = "",
+) -> dict[str, Any]:
+    """Convert one price into Play's local price for every region.
+
+    A calculation only (today's exchange rates and each country's pricing
+    patterns); nothing is created or changed.
+
+    Args:
+        package_name: App package name
+        price: Tax-exclusive price as a decimal string, e.g. "4.99"
+        currency_code: ISO 4217 currency of price, e.g. "USD"
+        product_tax_category_code: Optional product tax category code
+
+    Returns:
+        convertedRegionPrices (per region), convertedOtherRegionsPrice, regionVersion
+    """
+    units, nanos = _price_to_money(price)
+    code = currency_code.strip().upper()
+    if not re.fullmatch(r"[A-Z]{3}", code):
+        raise PlayStoreClientError(f"Invalid currency code {currency_code!r}; expected e.g. USD")
+    client = get_client_from_context()
+    return client.convert_region_prices(
+        package_name,
+        currency_code=code,
+        units=units,
+        nanos=nanos,
+        product_tax_category_code=product_tax_category_code or None,
+    )
+
+
+def _price_to_money(price: str) -> tuple[int, int]:
+    """Split a non-negative decimal price string into Money units and nanos."""
+    try:
+        value = Decimal(str(price).strip())
+    except InvalidOperation as e:
+        raise PlayStoreClientError(f"Invalid price {price!r}; expected e.g. 4.99") from e
+    if not value.is_finite() or value < 0:
+        raise PlayStoreClientError(f"Invalid price {price!r}; must be a non-negative number")
+    if value.as_tuple().exponent < -9:  # type: ignore[operator]
+        raise PlayStoreClientError(f"Invalid price {price!r}; at most 9 decimal places")
+    units = int(value)
+    nanos = int((value - units) * 1_000_000_000)
+    return units, nanos
+
+
 @mcp.tool(annotations=_WRITE_TOOL)
 def halt_release(
     package_name: str,
@@ -643,13 +732,31 @@ def get_reviews(
     package_name: str,
     max_results: int = 50,
     translation_language: str | None = None,
+    min_stars: int | None = None,
+    max_stars: int | None = None,
+    version_code: int | None = None,
+    unreplied_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Get recent reviews for an app.
+
+    Limits of the Google Play Reviews API (reviews.list): only reviews created
+    or modified in the LAST 7 DAYS, only reviews WITH TEXT (star-only ratings
+    never appear), and a quota of 200 GET requests per hour. Older reviews,
+    star-only ratings and rating history are only in the GCS bulk reports.
+    Install counts and store-listing views are not in any Play API.
+
+    Each review includes thumbs up/down counts, the reviewer's device
+    metadata (RAM, screen, CPU, GPU) and, when translated, the original text.
+    The star/version/reply filters are applied client-side while paging.
 
     Args:
         package_name: App package name
         max_results: Maximum number of reviews to return (default: 50, max: 100)
         translation_language: Optional language code to translate reviews to
+        min_stars: Only reviews with at least this many stars (1-5)
+        max_stars: Only reviews with at most this many stars (1-5)
+        version_code: Only reviews left on this app version code
+        unreplied_only: Only reviews without a developer reply
 
     Returns:
         List of reviews with ratings, comments, and author info
@@ -660,6 +767,10 @@ def get_reviews(
         package_name=package_name,
         max_results=min(max_results, 100),
         translation_language=translation_language,
+        min_stars=min_stars,
+        max_stars=max_stars,
+        version_code=version_code,
+        unreplied_only=unreplied_only,
     )
 
     return [review.model_dump() for review in reviews]
@@ -1455,20 +1566,43 @@ def get_review(
 # =============================================================================
 
 
+def _summarize_regional_prices(base_plan: dict[str, Any]) -> dict[str, Any]:
+    """Replace a base plan's per-region price table with a count of its regions."""
+    if "regionalConfigs" not in base_plan:
+        return base_plan
+    summary = {key: value for key, value in base_plan.items() if key != "regionalConfigs"}
+    summary["regionalConfigCount"] = len(base_plan["regionalConfigs"])
+    return summary
+
+
 @mcp.tool(annotations=_READ_TOOL)
-def list_subscriptions(package_name: str) -> list[dict[str, Any]]:
+def list_subscriptions(
+    package_name: str,
+    include_regional_prices: bool = False,
+) -> list[dict[str, Any]]:
     """List all subscription products for an app.
+
+    Per-region prices are omitted by default: each base plan carries ~170
+    regional prices, so even a few subscriptions exceed a tool result's size
+    limit. Each base plan reports ``regionalConfigCount`` instead. Use
+    get_subscription for one product's prices, or include_regional_prices=True
+    for all of them. (Ported from lusky3/play-store-mcp #190, MIT.)
 
     Args:
         package_name: App package name
+        include_regional_prices: Include each base plan's full ``regionalConfigs``
+            price table (default: False)
 
     Returns:
         List of subscription products with their base plans
     """
     client = get_client_from_context()
 
-    subscriptions = client.list_subscriptions(package_name)
-    return [sub.model_dump() for sub in subscriptions]
+    subscriptions = [sub.model_dump() for sub in client.list_subscriptions(package_name)]
+    if not include_regional_prices:
+        for sub in subscriptions:
+            sub["base_plans"] = [_summarize_regional_prices(bp) for bp in sub["base_plans"]]
+    return subscriptions
 
 
 @mcp.tool(annotations=_READ_TOOL)

@@ -48,6 +48,24 @@ class TrackInfo(BaseModel):
     releases: list[Release] = Field(default_factory=list, description="Releases on this track")
 
 
+# Ported from lusky3/play-store-mcp (MIT), applications.tracks.releases.list.
+class TrackReleaseSummary(BaseModel):
+    """A release on a track with its review (lifecycle) state."""
+
+    release_name: str | None = Field(None, description="Release name")
+    track: str | None = Field(None, description="Track the release belongs to")
+    lifecycle_state: str | None = Field(
+        None,
+        description=(
+            "Review/lifecycle state: DRAFT, NOT_SENT_FOR_REVIEW, IN_REVIEW, "
+            "APPROVED_NOT_PUBLISHED, NOT_APPROVED or PUBLISHED"
+        ),
+    )
+    active_artifacts: list[dict[str, Any]] = Field(
+        default_factory=list, description="Artifacts (bundles/APKs) active in this release"
+    )
+
+
 class DeploymentResult(OperationResult):
     """Result of a deployment operation."""
 
@@ -85,6 +103,18 @@ class Review(BaseModel):
     last_modified: datetime | None = Field(None, description="Last modification time")
     developer_reply: str | None = Field(None, description="Developer reply if present")
     developer_reply_time: datetime | None = Field(None, description="Reply time")
+    original_text: str | None = Field(
+        None, description="Untranslated text when translation_language was used"
+    )
+    thumbs_up_count: int | None = Field(None, description="Users who found the review helpful")
+    thumbs_down_count: int | None = Field(None, description="Users who found the review unhelpful")
+    device_metadata: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "Reviewer device: productName, manufacturer, deviceClass, ramMb, "
+            "screen size/density, cpuMake/cpuModel, glEsVersion, nativePlatform"
+        ),
+    )
 
 
 class ReviewReplyResult(OperationResult):
