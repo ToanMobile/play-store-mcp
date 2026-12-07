@@ -12,7 +12,6 @@ name against that document, so a typo fails the suite instead of the API.
 
 from __future__ import annotations
 
-import http.client
 import os
 import re
 import threading
@@ -20,13 +19,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-import httplib2
 import structlog
-from google.auth.exceptions import GoogleAuthError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from play_store_mcp.client import (
+    _NETWORK_ERRORS,
     PlayStoreClientError,
     _execute_once,
     _pages_in_budget,
@@ -43,16 +41,6 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# Failures of an API call that are not HttpError: socket/TLS/timeouts
-# (OSError), truncated or malformed HTTP responses that httplib2 re-raises
-# (http.client.HTTPException: IncompleteRead, BadStatusLine, ...), httplib2
-# protocol errors and token refresh/transport errors.
-_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
-    OSError,
-    http.client.HTTPException,
-    httplib2.HttpLib2Error,
-    GoogleAuthError,
-)
 # Bound on pages fetched beyond what ``limit`` needs at full page size.
 _EXTRA_PAGES = 2
 
@@ -551,7 +539,7 @@ class ReportingClient:
         """
         try:
             info = self._execute(resource.get(name=name), retry_server_errors=False)
-        except (HttpError, PlayStoreClientError, ValueError, *_TRANSPORT_ERRORS) as e:
+        except (HttpError, PlayStoreClientError, ValueError, *_NETWORK_ERRORS) as e:
             self._logger.warning("Freshness lookup failed; falling back", name=name, error=str(e))
             return None
         parsed = _parse_freshness(info, aggregation_period)
@@ -621,7 +609,7 @@ class ReportingClient:
             try:
                 resp = self._execute(fetch(min(limit - len(pages.items), page_cap), token))
                 page, next_token = _split_page(resp, key)
-            except (HttpError, PlayStoreClientError, ValueError, *_TRANSPORT_ERRORS) as e:
+            except (HttpError, PlayStoreClientError, ValueError, *_NETWORK_ERRORS) as e:
                 # ValueError: an undecodable or malformed response body.
                 if not pages.items:
                     if isinstance(e, PlayStoreClientError):
@@ -831,7 +819,7 @@ class ReportingClient:
             return self._execute(
                 service.apps().fetchReleaseFilterOptions(name=f"apps/{package_name}")
             )
-        except (HttpError, ValueError, *_TRANSPORT_ERRORS) as e:
+        except (HttpError, ValueError, *_NETWORK_ERRORS) as e:
             # ValueError: an undecodable response body.
             reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
             self._logger.exception("fetchReleaseFilterOptions failed", error=str(e))

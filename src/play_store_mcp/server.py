@@ -37,7 +37,7 @@ from play_store_mcp.client import (
     PlayStoreClientError,
 )
 from play_store_mcp.crashlytics_client import CrashlyticsClient
-from play_store_mcp.gcs_reports_client import GcsReportsClient
+from play_store_mcp.gcs_reports_client import GcsReportsClient, listing_warning
 from play_store_mcp.reporting_client import (
     DEFAULT_MAX_ROWS,
     METRIC_SETS,
@@ -4905,7 +4905,13 @@ def list_report_objects(
     def _list() -> dict[str, Any]:
         name = client.resolve_bucket(bucket)
         found, truncated = client.find_report_objects(name, kind, month, package_name)
-        result = {"bucket": name, "kind": kind, "objects": found, "truncated": truncated}
+        result = {
+            "bucket": name,
+            "kind": kind,
+            "objects": found,
+            "truncated": truncated,
+            **listing_warning(truncated),
+        }
         if any(i.get("package_ambiguous") for i in found):
             result["note"] = (
                 "Objects marked package_ambiguous may belong to a sibling app whose "

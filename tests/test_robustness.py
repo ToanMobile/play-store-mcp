@@ -15,7 +15,8 @@ from unittest.mock import MagicMock, patch
 import httplib2
 import pytest
 from fastmcp import Client
-from google.auth.exceptions import TransportError
+from google.auth.exceptions import RefreshError, TransportError
+from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 import play_store_mcp.analytics_client as analytics_module
@@ -26,7 +27,7 @@ import play_store_mcp.gcs_reports_client as gcs_module
 import play_store_mcp.reporting_client as reporting_module
 import play_store_mcp.reports as reports_module
 import play_store_mcp.server as server
-from tests.fake_transport import FakeHttp, publisher
+from tests.fake_transport import FakeHttp, publisher, reporting
 
 PKG = "com.example.app"
 DROPPED = [
@@ -477,3 +478,148 @@ async def test_unwritable_log_does_not_break_the_tool(tmp_path, monkeypatch):
         )
     assert "read-only mode" in json.dumps(result.structured_content)
     assert blocker.read_text() == "x"
+
+
+# --- review findings: redaction, file mode, network failures, listings --------
+
+LONG_TOKEN = "tokhead" + "abcdefghij" * 14 + "tokentail"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"package_name": PKG, "product_id": "gold", "purchaseToken": LONG_TOKEN},
+        {"package_name": PKG, "purchase_token": LONG_TOKEN},
+        {"package_name": PKG, "product_id": ["x"], "purchase_token": LONG_TOKEN},
+    ],
+)
+async def test_validation_errors_do_not_log_shortened_secrets(log_file, arguments):
+    await _call("get_product_purchase", arguments)
+    text = log_file.read_text(encoding="utf-8")
+    assert "get_product_purchase" in text
+    assert "tokhead" not in text
+    assert "tokentail" not in text
+
+
+@pytest.mark.parametrize("secret", ["abc1234", 98765])
+def test_short_and_numeric_secrets_are_scrubbed_as_whole_words(log_file, secret):
+    _, middleware = _middleware()
+    params = SimpleNamespace(name="x", arguments={"password": secret})
+    middleware._record(params, "raised", f"login failed for {secret}, not {secret}x", 0.0)
+    assert _records(log_file)[0]["error"] == f"login failed for [redacted], not {secret}x"
+
+
+def test_source_lines_quoted_in_an_error_are_dropped(log_file):
+    _, middleware = _middleware()
+    code = "a = 1\nawait call_tool('x', {'password': 'hunter2', 'n': 4})"
+    error = (
+        'Traceback:\n  File "main.py", line 2\n'
+        "    await call_tool('x', {'password': 'hunter2', 'n': 4})\n"
+        "    call_tool('x', {'password': 'hunter2'\n"
+        "ToolError: bad value hunter2"
+    )
+    middleware._record(
+        SimpleNamespace(name="execute", arguments={"code": code}), "raised", error, 0.0
+    )
+    logged = _records(log_file)[0]["error"]
+    assert "hunter2" not in logged
+    assert "call_tool" not in logged
+    assert "ToolError: bad value [redacted]" in logged
+
+
+def test_existing_log_file_becomes_private(log_file):
+    _, middleware = _middleware()
+    log_file.parent.mkdir()
+    log_file.write_text("")
+    log_file.chmod(0o644)
+    middleware._record(SimpleNamespace(name="x", arguments={}), "raised", "e", 0.0)
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+    assert len(_records(log_file)) == 1
+
+
+NETWORK_DOWN = [
+    httplib2.ServerNotFoundError("Unable to find the server"),
+    OSError(51, "Network is unreachable"),
+    RefreshError("token endpoint unreachable"),
+]
+
+
+@pytest.mark.parametrize("failure", NETWORK_DOWN, ids=lambda e: type(e).__name__)
+def test_network_loss_on_a_later_page_keeps_earlier_reviews(failure):
+    reviews = _client(FakeHttp((200, _page("a", token="t")), failure)).get_reviews(PKG)
+    assert [r.review_id for r in reviews] == ["a"]
+    assert reviews.truncated is True
+    assert type(failure).__name__ in reviews.warning
+
+
+@pytest.mark.parametrize("failure", NETWORK_DOWN, ids=lambda e: type(e).__name__)
+def test_network_loss_during_edit_cleanup_keeps_the_result(failure):
+    transport = FakeHttp((200, {"id": "e1"}), (200, {"listings": [{"language": "vi"}]}), failure)
+    [listing] = _client(transport).list_all_listings(PKG)
+    assert listing.language == "vi"
+    assert "DELETE" in transport.methods
+
+
+@pytest.mark.usefixtures("clock")
+def test_vitals_paging_stops_at_the_time_budget_with_what_it_has():
+    client = reporting_module.ReportingClient(credentials_json={"type": "service_account"})
+    client._service = reporting(
+        FakeHttp(*[(200, {"apps": [{"n": n}], "nextPageToken": f"t{n}"}) for n in range(9)])
+    )
+    pages = client._paginate(
+        lambda size, token: client._service.apps().search(pageSize=size, pageToken=token),
+        "apps",
+        9,
+        1,
+        "search apps",
+    )
+    assert 1 <= len(pages.items) < 9
+    assert pages.status(9)["truncated"] is True
+    assert "Stopped after" in pages.warning
+
+
+@pytest.fixture
+def slow_bucket():
+    client = gcs_module.GcsReportsClient(credentials_json={"type": "service_account"})
+    name = f"stats/installs/installs_{PKG}_202607_country.csv"
+    item = {"name": name, "size": "1", "generation": "1", "updated": "2026-07-09T00:00:00Z"}
+    client._service = build(
+        "storage",
+        "v1",
+        http=FakeHttp(*[(200, {"items": [item], "nextPageToken": f"t{n}"}) for n in range(60)]),
+        cache_discovery=False,
+    )
+    return client
+
+
+@pytest.mark.usefixtures("clock")
+def test_bucket_listing_stops_at_the_time_budget_with_a_warning(slow_bucket):
+    with patch.object(server, "get_gcs_reports_client_from_context", return_value=slow_bucket):
+        out = server.list_report_objects("installs", "2026-07", PKG, "pubsite_prod_rev_1")
+    assert len(out["objects"]) == 1
+    assert out["truncated"] is True
+    assert "time limit" in out["warning"]
+    assert len(slow_bucket._service._http.requests) < 9
+
+
+@pytest.mark.usefixtures("clock")
+def test_freshness_warns_when_its_listing_did_not_finish(slow_bucket):
+    out = slow_bucket.freshness("pubsite_prod_rev_1", PKG, "2026-07")
+    entry = out["reports"]["installs"]
+    assert entry["objects"] == 1
+    assert "time limit" in entry["warning"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("bad \x1b]app crashes\nevery day", "bad app crashes\nevery day"),
+        ("a\x1b]0;title\x07b", "ab"),
+        ("a\x1b]8;;http://x\x1b\\b", "ab"),
+        ("a\x1b", "a"),
+    ],
+)
+def test_unfinished_escapes_do_not_swallow_words(text, expected):
+    from play_store_mcp import text_safety
+
+    assert text_safety.clean_text(text) == expected

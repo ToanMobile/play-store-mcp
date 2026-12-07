@@ -7,8 +7,9 @@ to a JSON-lines file. It sits above the tools, so it also sees argument
 validation failures and, with code-mode on, the inner calls made by ``execute``.
 
 Ported from lusky3/play-store-mcp (MIT, #191), with these changes: list results
-and ``ok: false`` are recognised, every string below a secret-named argument is
-removed from the error text, and code-mode source is never written.
+and ``ok: false`` are recognised, every value below a secret-named argument is
+removed from the error text, an existing file is made private, and code-mode
+source is never written.
 """
 
 from __future__ import annotations
@@ -40,8 +41,10 @@ MAX_STRING = 500
 MAX_ERROR = 2000
 MAX_ITEMS = 20
 MAX_DEPTH = 5
-# Shorter values would blank out ordinary words of an error message.
-_MIN_SCRUBBED = 8
+# Secrets at least this long are removed wherever they occur in an error.
+_MIN_SUBSTRING = 8
+# Shorter source lines ("}", "x") say nothing and match too much.
+_MIN_SOURCE = 4
 
 # Argument names are compared lowercased with separators removed, so
 # purchase_token, purchaseToken and PURCHASE-TOKEN all match "token".
@@ -60,7 +63,9 @@ _REDACTED = "[redacted]"
 # Code-mode's ``execute`` takes its program in this argument. The program holds
 # the inner calls' arguments as literals, where names cannot be matched.
 _CODE_ARGUMENT = "code"
-_CODE_LITERAL_RE = re.compile(r"""['"]([^'"\s]{16,})['"]""")
+_CODE_LITERAL_RE = re.compile(r"""['"]([^'"\n]{4,})['"]""")
+# pydantic: "[type=..., input_value=<repr, shortened>, input_type=str]"
+_INPUT_ECHO_RE = re.compile(r"input_value=.*?(?=, input_type=\w+\])", re.DOTALL)
 # Purchase tokens sit in the URL that Google's errors echo.
 _URL_TOKEN_RE = re.compile(r"(/tokens/|[?&](?:access_|page)?token=)[^/:?&\s\"'<>]+", re.IGNORECASE)
 
@@ -118,28 +123,47 @@ def _loggable_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _secret_values(value: Any, *, secret: bool = False) -> list[str]:
-    """Every string held, at any depth, below a secret-named argument."""
-    if isinstance(value, str):
-        return [value] if secret else []
+    """Every string and number held, at any depth, below a secret-named argument."""
     if isinstance(value, dict):
         pairs = [(item, secret or _is_secret(str(key))) for key, item in value.items()]
     elif isinstance(value, list | tuple):
         pairs = [(item, secret) for item in value]
+    elif secret and isinstance(value, str | int | float) and not isinstance(value, bool):
+        return [str(value)]
     else:
         return []
     return [found for item, is_secret in pairs for found in _secret_values(item, secret=is_secret)]
 
 
+def _without_source(text: str, code: str) -> str:
+    """Drop the lines of ``text`` that quote ``code``, and its string literals."""
+    source = [line.strip() for line in code.splitlines() if len(line.strip()) >= _MIN_SOURCE]
+
+    def _quotes_source(line: str) -> bool:
+        line = line.strip()
+        return len(line) >= _MIN_SOURCE and (line in code or any(part in line for part in source))
+
+    text = "\n".join(line for line in text.splitlines() if not _quotes_source(line))
+    for literal in sorted(set(_CODE_LITERAL_RE.findall(code)), key=len, reverse=True):
+        text = text.replace(literal, _REDACTED)
+    return text
+
+
 def _scrub_error(text: str, arguments: dict[str, Any]) -> str:
     """Remove secret argument values from an error message, then truncate it."""
-    secrets = _secret_values(arguments)
+    # Validation errors echo inputs shortened in the middle, which no longer
+    # match the value they came from, so the echo is removed as a whole.
+    text = _INPUT_ECHO_RE.sub(f"input_value={_REDACTED}", text)
     code = arguments.get(_CODE_ARGUMENT)
     if isinstance(code, str):
-        secrets.extend(_CODE_LITERAL_RE.findall(code))
+        text = _without_source(text, code)
     # Longest first, so a secret containing another one is removed whole.
-    for secret in sorted(set(secrets), key=len, reverse=True):
-        if len(secret) >= _MIN_SCRUBBED:
+    for secret in sorted(set(_secret_values(arguments)), key=len, reverse=True):
+        if len(secret) >= _MIN_SUBSTRING:
             text = text.replace(secret, _REDACTED)
+        elif secret.strip():
+            # A short value is removed as a word, not from inside other words.
+            text = re.sub(rf"(?<!\w){re.escape(secret)}(?!\w)", _REDACTED, text)
     return _truncate(_URL_TOKEN_RE.sub(rf"\1{_REDACTED}", text), MAX_ERROR)
 
 
@@ -242,6 +266,9 @@ class FailureLogMiddleware(Middleware):
                 # 0o600: arguments may hold app data the operator didn't mean to share.
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "ab") as fh:
+                    # The mode above only applies to a file it creates.
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o600)
                     fh.write(line)
             except OSError as exc:
                 self._unwritable.add(path)

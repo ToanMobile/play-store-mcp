@@ -138,6 +138,15 @@ _TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
     http.client.HTTPException,
     google.auth.exceptions.TransportError,
 )
+# Every way a request can fail without an HTTP answer, adding no network, no DNS
+# and a refused token refresh. Not worth repeating, but handled the same where a
+# caller has something better to return than the error.
+_NETWORK_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    http.client.HTTPException,
+    httplib2.HttpLib2Error,
+    google.auth.exceptions.GoogleAuthError,
+)
 
 # What ``edits.commit`` does when the app has changes in review. Unset, the
 # parameter is not sent and Google's default applies (cancel that review and
@@ -411,7 +420,7 @@ def _reconnect_after_failure(transport: Any) -> Iterator[None]:
     """
     try:
         yield
-    except _TRANSPORT_ERRORS as e:
+    except _NETWORK_ERRORS as e:
         close = getattr(transport, "close", None)
         if callable(close):
             with contextlib.suppress(OSError):
@@ -856,7 +865,7 @@ class PlayStoreClient:
         try:
             self._execute(service.edits().delete(packageName=package_name, editId=edit_id))
             self._logger.debug("Deleted edit", package_name=package_name, edit_id=edit_id)
-        except (HttpError, *_TRANSPORT_ERRORS) as e:
+        except (HttpError, *_NETWORK_ERRORS) as e:
             # The edit may already be committed or expired. Cleanup runs in
             # ``finally`` blocks, where raising would replace a good result;
             # an abandoned edit expires on its own.
@@ -1603,7 +1612,7 @@ class PlayStoreClient:
         for page in _pages_in_budget(MAX_REVIEW_PAGES):
             try:
                 result = self._execute(service.reviews().list(**kwargs))
-            except (HttpError, *_TRANSPORT_ERRORS) as e:
+            except (HttpError, *_NETWORK_ERRORS) as e:
                 reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
                 if not page:
                     self._logger.exception("Failed to fetch reviews", error=str(e))

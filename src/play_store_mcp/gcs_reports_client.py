@@ -14,20 +14,18 @@ reach the bucket.
 
 from __future__ import annotations
 
-import http.client
 import os
 import threading
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
-import httplib2
 import structlog
-from google.auth.exceptions import GoogleAuthError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from play_store_mcp import reports
 from play_store_mcp.client import (
+    _NETWORK_ERRORS,
     PlayStoreClientError,
     _execute_once,
     _pages_in_budget,
@@ -58,12 +56,6 @@ MAX_TOTAL_BYTES = 256 * 1024 * 1024
 MAX_OBJECTS_PER_REPORT = 24
 _LIST_FIELDS = "items(name,size,updated,generation),nextPageToken"
 
-_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
-    OSError,
-    http.client.HTTPException,
-    httplib2.HttpLib2Error,
-    GoogleAuthError,
-)
 
 _PERMISSION_HINT = (
     "In Play Console > Users and permissions, give the service account 'View app "
@@ -128,6 +120,18 @@ def _size(item: dict[str, Any]) -> int | None:
         return int(item.get("size", ""))
     except (TypeError, ValueError):
         return None
+
+
+def listing_warning(truncated: bool) -> dict[str, str]:
+    """A ``warning`` entry for results built from an unfinished bucket listing."""
+    if not truncated:
+        return {}
+    return {
+        "warning": (
+            "The bucket listing stopped at its result, page or time limit, so there may be "
+            "more files than shown."
+        )
+    }
 
 
 def _missing(truncated: bool, what: str = "report") -> dict[str, Any]:
@@ -234,7 +238,7 @@ class GcsReportsClient:
         try:
             # Every call here is a GET, so 5xx is safe to retry.
             return _run_with_backoff(_locked, retry_server_errors=True)
-        except (HttpError, *_TRANSPORT_ERRORS) as e:
+        except (HttpError, *_NETWORK_ERRORS) as e:
             self._logger.warning("Cloud Storage call failed", what=what, error=str(e))
             raise _describe(e, what, object_read=object_read) from e
 
@@ -467,6 +471,7 @@ class GcsReportsClient:
                     "listing_truncated": truncated,
                     "last_updated": max(updated) if updated else None,
                     "dimensions": sorted({i["dimension"] for i in found if i.get("dimension")}),
+                    **listing_warning(truncated),
                 }
             )
             if not found:
@@ -578,6 +583,7 @@ class GcsReportsClient:
             "listing_truncated": truncated,
             "objects_truncated": len(chosen) > MAX_OBJECTS_PER_REPORT,
             "objects": summaries,
+            **listing_warning(truncated),
         }
         if skipped:
             result["skipped_objects"] = skipped
@@ -629,8 +635,13 @@ class GcsReportsClient:
         }
         if not found:
             return {**base, **_missing(truncated)}
-        if truncated or len(found) > MAX_OBJECTS_PER_REPORT:
-            # Partial money totals look like real ones: refuse instead.
+        # Partial money totals look like real ones: refuse instead.
+        if truncated:
+            raise GcsReportsError(
+                f"The bucket listing for {kind} {ym} did not finish; refusing to total a "
+                "partial set. Try again, or use list_report_objects to inspect the files."
+            )
+        if len(found) > MAX_OBJECTS_PER_REPORT:
             raise GcsReportsError(
                 f"{kind} for {ym} spans more than {MAX_OBJECTS_PER_REPORT} files; refusing to "
                 "total a partial set. Use list_report_objects to inspect them."
