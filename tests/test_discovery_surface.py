@@ -81,11 +81,27 @@ def _dict_keys(scope: ast.AST, name: str) -> tuple[set[str], bool]:
     """
     keys: set[str] = set()
     opaque = False
+    assigned = False
     for node in ast.walk(scope):
+        # In-place changes the walk cannot read: name.update(...),
+        # name.setdefault(...), name |= ...
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == name
+            and node.func.attr in {"update", "setdefault"}
+        ) or (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+        ):
+            opaque = True
         if isinstance(node, ast.Assign | ast.AnnAssign):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 if isinstance(target, ast.Name) and target.id == name and node.value is not None:
+                    assigned = True
                     if isinstance(node.value, ast.Dict):
                         for key in node.value.keys:
                             if isinstance(key, ast.Constant) and isinstance(key.value, str):
@@ -105,7 +121,8 @@ def _dict_keys(scope: ast.AST, name: str) -> tuple[set[str], bool]:
                         keys.add(target.slice.value)
                     else:
                         opaque = True
-    return keys, opaque
+    # Never assigned here (e.g. a function parameter): contents unknown.
+    return keys, opaque or not assigned
 
 
 def _call_chain(node: ast.Call) -> str | None:
@@ -119,15 +136,17 @@ def _call_chain(node: ast.Call) -> str | None:
     return None
 
 
-def surface_problems(source: str, discovery: dict) -> tuple[list[str], set[str]]:
+def surface_problems(source: str, discovery: dict) -> tuple[list[str], set[str], set[str]]:
     """Check every ``service....method(...)`` call in ``source`` against discovery.
 
     Parameters are read from the call's keywords and from the dict passed as
     ``**kwargs`` (literal keys and ``kwargs["key"] = ...`` stores). Body fields
     are read the same way from ``body=``. Returns the problems found (unknown
     or deprecated parameters, unknown or deprecated body fields, a body sent
-    to a method without one) and the methods whose parameters could not be
-    read statically.
+    to a method without one), the methods whose parameters could not be read
+    statically, and those whose top-level body fields could not be (a body
+    built by a helper or changed in place). Nested body fields are not
+    checked.
     """
     methods = _flatten_methods(discovery)
     global_params = set(discovery.get("parameters", {}))
@@ -135,6 +154,7 @@ def surface_problems(source: str, discovery: dict) -> tuple[list[str], set[str]]
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     problems: list[str] = []
     opaque: set[str] = set()
+    opaque_bodies: set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -173,24 +193,33 @@ def surface_problems(source: str, discovery: dict) -> tuple[list[str], set[str]]
             continue
         props = discovery["schemas"][ref].get("properties", {})
         if isinstance(body, ast.Name):
-            fields, _ = _dict_keys(scope, body.id)
+            fields, unreadable = _dict_keys(scope, body.id)
         elif isinstance(body, ast.Dict):
-            fields = {k.value for k in body.keys if isinstance(k, ast.Constant)}
+            fields = {
+                k.value
+                for k in body.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            }
+            unreadable = len(fields) != len(body.keys)
         else:
-            fields = set()
+            fields, unreadable = set(), True
+        if unreadable:
+            opaque_bodies.add(chain)
         for field in sorted(fields):
             if field not in props:
                 problems.append(f"{chain}: unknown body field {field}")
             elif props[field].get("deprecated"):
                 problems.append(f"{chain}: deprecated body field {field}")
-    return problems, opaque
+    return problems, opaque, opaque_bodies
 
 
 def test_client_sends_only_known_non_deprecated_parameters_and_fields():
-    problems, opaque = surface_problems(
+    problems, opaque, opaque_bodies = surface_problems(
         CLIENT_SOURCE.read_text(encoding="utf-8"), _load_discovery()
     )
     assert not problems, problems
+    # The new read method's body was read field by field, not skipped.
+    assert "monetization.convertRegionPrices" not in opaque_bodies
     # Every call's parameters were readable, so the check above covered them all.
     assert not opaque, f"parameters not statically readable for: {sorted(opaque)}"
 
@@ -216,7 +245,36 @@ def bad(service, pkg):
     service.reviews().get(packageName=pkg, reviewId="r", body={{}})
     service.{method_path}({deprecated_param[1]}=1)
 """
-    problems, _ = surface_problems(source, discovery)
+    deprecated_field = next(
+        (method, name)
+        for method, definition in _flatten_methods(discovery).items()
+        if "request" in definition
+        for name, prop in discovery["schemas"][definition["request"]["$ref"]]
+        .get("properties", {})
+        .items()
+        if prop.get("deprecated")
+    )
+    field_path = deprecated_field[0].replace(".", "().")
+    source += f"""
+def bad_field(service):
+    service.{field_path}(body={{"{deprecated_field[1]}": 1}})
+
+def opaque(service, kwargs, body):
+    service.reviews().list(**kwargs)
+    service.monetization().convertRegionPrices(packageName="p", body=body)
+
+def mutated(service):
+    kwargs = {{"packageName": "p"}}
+    kwargs.update(extra=1)
+    body = {{}}
+    body |= {{"x": 1}}
+    service.reviews().get(**kwargs)
+    service.reviews().reply(packageName="p", reviewId="r", body=body)
+"""
+    problems, opaque, opaque_bodies = surface_problems(source, discovery)
+    assert f"{deprecated_field[0]}: deprecated body field {deprecated_field[1]}" in problems
+    assert {"reviews.list", "reviews.get"} <= opaque
+    assert {"monetization.convertRegionPrices", "reviews.reply"} <= opaque_bodies
     assert "reviews.list: unknown parameter maxResultz" in problems
     assert "monetization.convertRegionPrices: unknown body field notAField" in problems
     assert "reviews.get: sends a body but takes no request" in problems

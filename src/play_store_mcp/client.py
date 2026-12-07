@@ -1314,8 +1314,8 @@ class PlayStoreClient:
         """
         _validate_package_name(package_name)
         _validate_track_name(track)
+        service = self._get_service()  # before the edit: nothing to leak if this fails
         edit_id = self._create_edit(package_name)
-        service = self._get_service()
         try:
             result: dict[str, Any] = self._execute(
                 service.edits()

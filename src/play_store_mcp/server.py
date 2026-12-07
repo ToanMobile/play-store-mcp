@@ -605,9 +605,11 @@ def convert_region_prices(
         convertedRegionPrices (per region), convertedOtherRegionsPrice, regionVersion
     """
     units, nanos = _price_to_money(price)
-    code = currency_code.strip().upper()
-    if not re.fullmatch(r"[A-Z]{3}", code):
+    # Check ASCII letters before upper-casing: "uß".upper() is "USS".
+    code = currency_code.strip()
+    if not re.fullmatch(r"[A-Za-z]{3}", code, flags=re.ASCII):
         raise PlayStoreClientError(f"Invalid currency code {currency_code!r}; expected e.g. USD")
+    code = code.upper()
     client = get_client_from_context()
     return client.convert_region_prices(
         package_name,
@@ -636,7 +638,9 @@ def _price_to_money(price: str) -> tuple[int, int]:
         raise PlayStoreClientError(f"Invalid price {price!r}; expected e.g. 4.99") from e
     if not value.is_finite() or value < 0:
         raise PlayStoreClientError(f"Invalid price {price!r}; must be a non-negative number")
-    if value and value.adjusted() >= _MAX_PRICE_DIGITS:
+    if value.is_zero():
+        return 0, 0  # also "0e999999999" / "-0": no arithmetic on the exponent
+    if value.adjusted() >= _MAX_PRICE_DIGITS:
         raise PlayStoreClientError(f"Invalid price {price!r}; must be below 10^{_MAX_PRICE_DIGITS}")
     # Compare values, not the written exponent: "4.9900000000" is 4.99.
     if value != value.quantize(_NANO):
@@ -1582,10 +1586,9 @@ def get_review(
 
 def _summarize_regional_prices(base_plan: dict[str, Any]) -> dict[str, Any]:
     """Replace a base plan's per-region price table with a count of its regions."""
-    if "regionalConfigs" not in base_plan:
-        return base_plan
+    # Google's JSON omits empty repeated fields: no key means zero regions.
     summary = {key: value for key, value in base_plan.items() if key != "regionalConfigs"}
-    configs = base_plan["regionalConfigs"]
+    configs = base_plan.get("regionalConfigs")
     summary["regionalConfigCount"] = len(configs) if isinstance(configs, list) else 0
     return summary
 

@@ -264,6 +264,19 @@ def test_country_availability_uses_and_deletes_edit():
     service.edits.return_value.commit.assert_not_called()
 
 
+def test_country_availability_gets_service_before_opening_edit():
+    client = _client(MagicMock())
+    order: list[str] = []
+    with (
+        patch.object(client, "_get_service", side_effect=RuntimeError("auth")) as get_service,
+        patch.object(client, "_create_edit", side_effect=lambda *_: order.append("edit")),
+        pytest.raises(RuntimeError),
+    ):
+        client.get_country_availability(PKG, "production")
+    get_service.assert_called_once()
+    assert order == []  # no edit was opened, so none can leak
+
+
 def test_country_availability_deletes_edit_on_error():
     service = MagicMock()
     service.edits.return_value.insert.return_value.execute.return_value = {"id": "e2"}
@@ -292,6 +305,9 @@ def test_country_availability_deletes_edit_on_error():
         ("0.10000000000", 0, 100_000_000),
         ("1e2", 100, 0),
         ("999999999999.999999999", 999_999_999_999, 999_999_999),
+        # Zero with a huge exponent is still zero, without exponent arithmetic.
+        ("0e999999999", 0, 0),
+        ("-0E+999999999", 0, 0),
     ],
 )
 def test_price_to_money(price, units, nanos):
@@ -315,6 +331,12 @@ def test_price_to_money(price, units, nanos):
 def test_price_to_money_rejects_bad_values(price):
     with pytest.raises(PlayStoreClientError, match="Invalid price"):
         server._price_to_money(price)
+
+
+def test_overlong_price_is_rejected_by_length():
+    # 65 chars, value 1: only the length check rejects it.
+    with pytest.raises(PlayStoreClientError, match="too long"):
+        server._price_to_money("1." + "0" * 63)
 
 
 def test_huge_exponent_price_is_rejected_instantly():
@@ -343,7 +365,7 @@ def test_convert_region_prices_tool_builds_money_body():
     )
 
 
-@pytest.mark.parametrize("currency", ["US", "USDT", "12$", ""])
+@pytest.mark.parametrize("currency", ["US", "USDT", "12$", "", "uß", "\uff35\uff33\uff24"])
 def test_convert_region_prices_rejects_bad_currency(currency):
     client = MagicMock()
     with (
@@ -388,7 +410,8 @@ def test_list_subscriptions_summarizes_regional_prices_by_default():
     assert sub["product_id"] == "pro"
     assert sub["base_plans"] == [
         {"basePlanId": "m", "regionalConfigCount": 2},
-        {"basePlanId": "y"},
+        # Google omits empty repeated fields: no key means zero regions.
+        {"basePlanId": "y", "regionalConfigCount": 0},
         {"basePlanId": "draft", "regionalConfigCount": 0},
     ]
 
