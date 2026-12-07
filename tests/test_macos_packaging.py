@@ -176,6 +176,9 @@ def test_install_sha256_and_skip_checksum_are_exclusive(tmp_path, binary):
         "{sha}\n{sha}\n",
         "not-a-hash  play-store-mcp-macos-arm64\n",
         "",
+        "{sha} play-store-mcp-macos-arm64\n",
+        "{sha} \n",
+        "{sha}  play-store-mcp-macos-arm64\n\n",
     ],
 )
 def test_install_rejects_malformed_sidecar(tmp_path, binary, content):
@@ -185,11 +188,67 @@ def test_install_rejects_malformed_sidecar(tmp_path, binary, content):
     assert not (tmp_path / "bin").exists()
 
 
-@pytest.mark.parametrize("content", ["{sha}\n", "{sha}  play-store-mcp-macos-arm64\n"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{sha}\n",
+        "{sha}",
+        "{sha}  play-store-mcp-macos-arm64\n",
+        "{sha} *play-store-mcp-macos-arm64\n",
+    ],
+)
 def test_install_accepts_well_formed_sidecar(tmp_path, binary, content):
     Path(f"{binary}.sha256").write_text(content.format(sha=_sha(binary)))
     result = _run(INSTALL, str(binary), "bin", cwd=tmp_path)
     assert result.returncode == 0, result.stderr
+
+
+def test_install_accepts_options_after_paths(tmp_path, binary):
+    result = _run(INSTALL, str(binary), "bin", "--sha256", _sha(binary), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "verified against --sha256" in result.stdout
+    assert (tmp_path / "bin" / "play-store-mcp").is_file()
+    assert not (tmp_path / "--sha256").exists()
+
+
+def test_install_trailing_sha256_without_value_never_falls_back(tmp_path, binary):
+    # `install.sh bin --sha256 $HASH` with an empty, unquoted $HASH.
+    Path(f"{binary}.sha256").write_text(f"{_sha(binary)}  {binary.name}\n")
+    result = _run(INSTALL, str(binary), "--sha256", cwd=tmp_path)
+    assert result.returncode == 2
+    assert not (tmp_path / "--sha256").exists()
+
+
+def test_skip_checksum_still_enforces_a_present_sidecar(tmp_path, binary):
+    Path(f"{binary}.sha256").write_text("0" * 64 + "  x\n")
+    result = _run(INSTALL, "--skip-checksum", str(binary), "bin", cwd=tmp_path)
+    assert result.returncode == 3
+    assert not (tmp_path / "bin").exists()
+
+
+def test_install_installs_the_bytes_it_verified(tmp_path, binary):
+    # A shasum that swaps the source file right after hashing: the installed
+    # file must still be the verified bytes, i.e. the private staged copy.
+    real_shasum = shutil.which("shasum")
+    if real_shasum is None:
+        pytest.skip("needs shasum")
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    _write_exe(
+        fake_bin / "shasum",
+        f'#!/bin/sh\n"{real_shasum}" "$@"\nprintf evil > "{binary}"\n',
+    )
+    original = binary.read_bytes()
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+    }
+    expected = hashlib.sha256(original).hexdigest()
+    result = _run(INSTALL, "--sha256", expected, str(binary), "bin", cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stderr
+    assert binary.read_bytes() == b"evil"  # the swap happened
+    assert (tmp_path / "bin" / "play-store-mcp").read_bytes() == original
 
 
 def test_install_dir_that_is_a_file_exits_2(tmp_path, binary):
@@ -430,6 +489,36 @@ def test_build_refuses_when_target_is_a_directory(tmp_path, blocker):
     assert [p.name for p in out.iterdir()] == [blocker]
 
 
+def test_interrupted_publish_never_pairs_new_binary_with_old_checksum(tmp_path):
+    # mv fails on the checksum rename (as if killed between the two renames):
+    # the old checksum must already be gone, so install.sh refuses the binary
+    # instead of checking it against the previous build's hash.
+    root, env = _build_tree(tmp_path, smoke_rc=0)
+    fake_bin = Path(env["PATH"].split(os.pathsep)[0])
+    _write_exe(
+        fake_bin / "mv",
+        '#!/bin/sh\nfor last; do :; done\ncase "$last" in *.sha256) exit 1 ;; esac\n'
+        'exec /bin/mv "$@"\n',
+    )
+    out = tmp_path / "out"
+    out.mkdir()
+    old = out / "play-store-mcp-macos-arm64"
+    old.write_bytes(b"previous-build")
+    Path(f"{old}.sha256").write_text(f"{_sha(old)}  {old.name}\n")
+    result = _build(root, str(out), tmp_path, env)
+    assert result.returncode != 0
+    assert old.read_bytes() == b"built-binary"
+    assert not Path(f"{old}.sha256").exists()
+
+
+def test_build_refuses_dangling_symlink_out_dir(tmp_path):
+    root, env = _build_tree(tmp_path, smoke_rc=0)
+    (tmp_path / "out").symlink_to(tmp_path / "missing")
+    result = _build(root, "out", tmp_path, env)
+    assert result.returncode == 2
+    assert not (tmp_path / "calls.log").exists()
+
+
 def test_build_refuses_out_dir_that_is_a_file(tmp_path):
     root, env = _build_tree(tmp_path, smoke_rc=0)
     (tmp_path / "out").write_text("a file")
@@ -498,7 +587,9 @@ def fake_server(tmp_path: Path):
     return make
 
 
-def test_smoke_env_has_no_credentials_and_isolated_home(tmp_path):
+def test_smoke_env_has_no_credentials_and_isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/secret/key.json")
+    monkeypatch.setenv("PLAY_STORE_MCP_CREDENTIALS", "{}")
     smoke = _load_smoke()
     env = smoke._env("0", str(tmp_path))
     assert not any(key.startswith("GOOGLE") for key in env)
@@ -507,6 +598,11 @@ def test_smoke_env_has_no_credentials_and_isolated_home(tmp_path):
     assert env["CLOUDSDK_CONFIG"].startswith(str(tmp_path))
     assert env["NO_GCE_CHECK"] == "True"
     assert env["PLAY_STORE_MCP_READ_ONLY"] == "1"
+    assert "/secret/key.json" not in env.values()
+    assert "PLAY_STORE_MCP_CREDENTIALS" not in env
+    transport = smoke._client("/bin/true", "0", str(tmp_path)).transport
+    assert transport.cwd == str(tmp_path)
+    assert transport.keep_alive is False
 
 
 def test_smoke_passes_a_good_server(fake_server):

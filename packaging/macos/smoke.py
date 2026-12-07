@@ -26,6 +26,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import anyio
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from mcp.shared.exceptions import MCPError
@@ -43,6 +44,9 @@ NO_CREDENTIALS_MARKER = "No credentials"
 # task-group failures wrapping any of those.
 _SERVER_FAILURES: tuple[type[BaseException], ...] = (
     MCPError,
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+    anyio.EndOfStream,
     OSError,
     RuntimeError,
     ValueError,
@@ -71,6 +75,7 @@ def _client(binary: str, code_mode: str, home: str) -> Client:
         args=["--transport", "stdio"],
         env=_env(code_mode, home),
         cwd=home,
+        keep_alive=False,  # the server exits with the client, before HOME is removed
     )
     return Client(transport, timeout=CALL_TIMEOUT_S, init_timeout=INIT_TIMEOUT_S)
 

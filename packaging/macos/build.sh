@@ -14,7 +14,9 @@
 # checksum first, then renames the new binary and its checksum into place
 # (both are staged inside OUT_DIR, so each rename is atomic): an interrupted
 # publish leaves a binary without a checksum, which install.sh refuses, never
-# a binary next to the wrong checksum.
+# a binary next to the wrong checksum. Do not run two builds into the same
+# OUT_DIR at once: their publishes can interleave (install.sh then refuses
+# the mismatched pair with exit 3).
 set -euo pipefail
 unset CDPATH  # `cd relative` must not resolve elsewhere or print a path
 
@@ -28,7 +30,7 @@ case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 ARCH="$(uname -m)"
 NAME="play-store-mcp-macos-$ARCH"
 BIN="$OUT/$NAME"
-if [[ -e "$OUT" && ! -d "$OUT" ]]; then
+if [[ (-e "$OUT" || -L "$OUT") && ! -d "$OUT" ]]; then
   echo "build.sh: OUT_DIR exists and is not a directory: $OUT" >&2
   exit 2
 fi
@@ -70,7 +72,11 @@ uv sync --locked --inexact --extra build --quiet
 BUILT="$WORK/dist/$NAME"
 .venv/bin/python packaging/macos/smoke.py "$BUILT"
 
-SUM="$(shasum -a 256 -- "$BUILT" | cut -d' ' -f1)"
+if command -v shasum >/dev/null 2>&1; then
+  SUM="$(shasum -a 256 -- "$BUILT" | cut -d' ' -f1)"
+else
+  SUM="$(sha256sum -- "$BUILT" | cut -d' ' -f1)"
+fi
 mkdir -p -- "$OUT"
 STAGED_BIN="$(mktemp "$OUT/.$NAME.XXXXXX")"
 STAGED_SUM="$(mktemp "$OUT/.$NAME.sha256.XXXXXX")"

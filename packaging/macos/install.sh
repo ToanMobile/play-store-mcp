@@ -10,7 +10,9 @@
 # writes next to it; with neither, the install is refused unless
 # --skip-checksum is given.
 #
-# Only --sha256 with a hash from a channel you trust proves the binary is the
+# --skip-checksum only allows installing when there is no checksum at all: a
+# sidecar that is present is still enforced. Only --sha256 with a hash from a
+# channel you trust proves the binary is the
 # one that was built. A .sha256 file downloaded from the same place as the
 # binary only proves the download is intact.
 #
@@ -43,6 +45,9 @@ EXPECTED=""
 EXPECTED_FROM=""
 SHA_GIVEN=0
 SKIP_CHECKSUM=0
+POSITIONAL=()
+# Options may come before or after the paths (`install.sh bin --sha256 H`);
+# only after `--` is everything a path.
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --sha256)
@@ -53,11 +58,12 @@ while [[ $# -gt 0 ]]; do
       EXPECTED="$2"; EXPECTED_FROM="--sha256"; SHA_GIVEN=1; shift 2 ;;
     --skip-checksum) SKIP_CHECKSUM=1; shift ;;
     --help|-h) usage ;;
-    --) shift; break ;;
+    --) shift; POSITIONAL+=("$@"); break ;;
     -*) echo "install.sh: unknown option: $1" >&2; usage ;;
-    *) break ;;
+    *) POSITIONAL+=("$1"); shift ;;
   esac
 done
+set -- ${POSITIONAL[@]+"${POSITIONAL[@]}"}
 [[ $# -ge 1 && $# -le 2 ]] || usage
 if [[ "$SHA_GIVEN" -eq 1 && "$SKIP_CHECKSUM" -eq 1 ]]; then
   echo "install.sh: --sha256 and --skip-checksum are mutually exclusive" >&2
@@ -98,13 +104,16 @@ STAGED="$STAGE/play-store-mcp"
 cat -- "$SRC" > "$STAGED"  # private copy: checked and installed from here
 
 if [[ "$SHA_GIVEN" -eq 0 && -f "$SRC.sha256" ]]; then
-  # Exactly one line: "<64 hex>" optionally followed by "  <name>".
-  SIDECAR="$(cat -- "$SRC.sha256")"
-  if [[ ! "$SIDECAR" =~ ^[0-9a-fA-F]{64}(\ [^[:cntrl:]]*)?$ ]]; then
+  # Exactly one line, as shasum writes it: "<64 hex>" optionally followed
+  # by two spaces (or " *") and a name, ending in at most one newline.
+  SIDECAR="$(cat -- "$SRC.sha256"; printf x)"
+  SIDECAR="${SIDECAR%x}"
+  SIDECAR_LINE="${SIDECAR%$'\n'}"
+  if [[ ! "$SIDECAR_LINE" =~ ^[0-9a-fA-F]{64}((\ \ |\ \*)[^[:cntrl:]]+)?$ ]]; then
     echo "install.sh: malformed checksum file: $SRC.sha256" >&2
     exit 2
   fi
-  EXPECTED="${SIDECAR%% *}"
+  EXPECTED="${SIDECAR_LINE:0:64}"
   EXPECTED_FROM="$SRC.sha256 (integrity only, not authenticity)"
 fi
 if [[ -n "$EXPECTED" ]]; then

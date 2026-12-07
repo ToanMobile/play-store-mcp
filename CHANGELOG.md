@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integrity; only `--sha256` from a trusted channel proves authenticity.
   An empty `--sha256`, `--sha256` with `--skip-checksum`, a malformed
   sidecar, or an INSTALL_DIR that is a file or not writable exit 2.
+  Options may follow the paths. `--skip-checksum` never overrides a
+  sidecar that is present.
 - `build.sh` creates OUT_DIR only when publishing, refuses an OUT_DIR that
   is a file or a target that is a directory, and publishes atomically: old checksum removed, then binary and new
   checksum renamed into place, so a binary never sits next to a wrong

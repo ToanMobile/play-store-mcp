@@ -67,7 +67,7 @@ written next to the binary.
 
 `install.sh` copies the binary to a private staging directory and checks
 that copy's SHA-256 (`--sha256 HEX`, or else the `.sha256` file next to the
-binary; `--skip-checksum` to install without one), then installs exactly that
+binary; `--skip-checksum` only allows installing when there is no checksum at all — a sidecar that is present is still enforced), then installs exactly that
 copy atomically with mode 0755 and prints the `.mcp.json` entry to use, with
 read-only mode on. Only a `--sha256` taken from a channel you trust proves
 the binary is genuine; a `.sha256` file downloaded alongside it only proves
