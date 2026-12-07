@@ -7,15 +7,19 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import tomllib
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from play_store_mcp import __version__, server
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "packaging" / "mcpb" / "build.py"
@@ -33,13 +37,17 @@ def build() -> Any:
     return module
 
 
-@pytest.fixture
-def binary(tmp_path: Path) -> Path:
-    path = tmp_path / "play-store-mcp-macos-arm64"
-    path.write_bytes(b"#!/bin/sh\nexit 0\n")
+def _stand_in(directory: Path, command: str) -> Path:
+    path = directory / "play-store-mcp-macos-arm64"
+    path.write_text(f"#!/bin/sh\n{command}\n")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n")
     return path
+
+
+@pytest.fixture
+def binary(tmp_path: Path) -> Path:
+    return _stand_in(tmp_path, "exit 0")
 
 
 @pytest.fixture
@@ -186,3 +194,43 @@ def test_same_input_gives_the_same_bundle(
     monkeypatch.setattr(build, "_smoke", lambda _path: [])
     bundles = [build.build(binary, tmp_path / name).read_bytes() for name in ("a", "b")]
     assert bundles[0] == bundles[1]
+
+
+def test_binary_of_another_version_is_refused(build: Any, monkeypatch: Any) -> None:
+    installed = Path(sys.executable).parent / "play-store-mcp"
+    monkeypatch.setattr(build, "project", lambda: {"version": __version__})
+    assert build._smoke(installed) == []
+    monkeypatch.setattr(build, "project", lambda: {"version": "99.0"})
+    assert build._smoke(installed) == [f"expected version 99.0, the server reports {__version__}"]
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_killed_build_leaves_no_files(tmp_path: Path, out: Path, signum: signal.Signals) -> None:
+    started, temporary = tmp_path / "started", tmp_path / "tmp"
+    temporary.mkdir()
+    binary = _stand_in(tmp_path, f"touch '{started}'\nexec sleep 60")
+    build = subprocess.Popen(
+        [sys.executable, str(SCRIPT), str(binary), str(out)],
+        env={**os.environ, "TMPDIR": str(temporary)},
+    )
+    try:
+        for _ in range(600):
+            if started.exists():
+                break
+            threading.Event().wait(0.05)  # conftest replaces time.sleep
+        assert len(list(out.iterdir())) == 1
+        build.send_signal(signum)
+        assert build.wait(timeout=30) == 128 + signum
+    finally:
+        build.kill()
+        build.wait()
+    assert list(out.iterdir()) == []
+    assert list(temporary.iterdir()) == []
+
+
+def test_server_reports_its_own_version(capsys: Any) -> None:
+    assert server.mcp.version == __version__
+    with pytest.raises(SystemExit) as done:
+        server.main(["--version"])
+    assert done.value.code == 0
+    assert capsys.readouterr().out == f"play-store-mcp {__version__}\n"

@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added (fork) — Claude Desktop bundle
 - `packaging/mcpb/build.py` packs the macOS binary into a `.mcpb` bundle that asks
   for the key file and leaves writes off. The binary is checked against its
-  checksum and smoke-tested again after packing.
+  checksum and the project's version, and smoke-tested again after packing.
+- `play-store-mcp --version`. MCP clients now see this version too; they were shown
+  the version of FastMCP.
 - The getting started guide covers both APIs, the permissions for reading only,
   the reports bucket and `doctor`.
 

@@ -107,10 +107,13 @@ def _blocked_by_read_only(result: object) -> bool:
     return isinstance(error, str) and READ_ONLY_MARKER in error
 
 
-async def _check_classic(binary: str, home: str, errors: list[str]) -> None:
+async def _check_classic(binary: str, home: str, errors: list[str], version: str | None) -> None:
     started = time.perf_counter()
     async with _client(binary, "0", home) as client:
         ready = time.perf_counter() - started
+        reported = client.server_info.version if client.server_info else None
+        if version is not None and reported != version:
+            errors.append(f"expected version {version}, the server reports {reported}")
         tools = await client.list_tools()
         if len(tools) < MIN_TOOLS:
             errors.append(f"expected >= {MIN_TOOLS} tools, got {len(tools)}")
@@ -140,20 +143,25 @@ async def _check_code_mode(binary: str, home: str, errors: list[str]) -> None:
     print(f"code-mode surface: {sorted(names)}")
 
 
-async def _check(binary: str) -> list[str]:
+async def _check(binary: str, version: str | None) -> list[str]:
     errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="play-store-mcp-smoke-") as home:
-        await _check_classic(binary, home, errors)
+        await _check_classic(binary, home, errors, version)
         await _check_code_mode(binary, home, errors)
     return errors
 
 
-def run(binary: str, total_timeout: float = TOTAL_TIMEOUT_S) -> list[str]:
-    """Run every check; return the failures (empty list means the binary is good)."""
+def run(
+    binary: str, total_timeout: float = TOTAL_TIMEOUT_S, version: str | None = None
+) -> list[str]:
+    """Run every check; return the failures (empty list means the binary is good).
+
+    With ``version``, a server that reports another one fails too.
+    """
     if not Path(binary).is_file() or not os.access(binary, os.X_OK):
         return [f"not an executable file: {binary}"]
     try:
-        return asyncio.run(asyncio.wait_for(_check(binary), timeout=total_timeout))
+        return asyncio.run(asyncio.wait_for(_check(binary, version), timeout=total_timeout))
     except TimeoutError:
         return [f"timed out after {total_timeout:.0f}s"]
     except _SERVER_FAILURES as exc:

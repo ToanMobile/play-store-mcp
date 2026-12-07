@@ -29,6 +29,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from play_store_mcp import api_get, aso, confirmation, doctor, failure_log, guides, public_store
+from play_store_mcp._version import __version__
 from play_store_mcp.analytics_client import AnalyticsDataClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
@@ -478,6 +479,7 @@ def _build_transforms() -> list[Any]:
 # Initialize the MCP server
 mcp = FastMCP(
     "Play Store MCP Server",
+    version=__version__,
     instructions=guides.INSTRUCTIONS,
     lifespan=lifespan,
     # The default package goes first, so code-mode's search and schemas see it.
@@ -6236,6 +6238,7 @@ def main(argv: list[str] | None = None) -> None:
         description="Play Store MCP Server",
         epilog="Run 'play-store-mcp doctor' to check credentials and API access.",
     )
+    parser.add_argument("--version", action="version", version=f"play-store-mcp {__version__}")
     parser.add_argument(
         "--transport",
         choices=["stdio", "sse", "streamable-http"],

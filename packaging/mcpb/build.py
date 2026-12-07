@@ -5,8 +5,8 @@ Usage: python packaging/mcpb/build.py BINARY [OUT_DIR]      # default: ./dist
 BINARY is dist/play-store-mcp-macos-<arch> from packaging/macos/build.sh, with
 its .sha256 file next to it. The result, OUT_DIR/play-store-mcp-<version>-
 macos-<arch>.mcpb, is published only after the binary unpacked from it has
-passed the smoke test. It works on Macs of that architecture only: a manifest
-can name a platform, not an architecture.
+reported this version and passed the smoke test. It works on Macs of that
+architecture only: a manifest can name a platform, not an architecture.
 
 Manifest format: https://github.com/anthropics/mcpb/blob/main/MANIFEST.md (0.3).
 
@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 import tomllib
@@ -167,12 +168,12 @@ def _smoke(binary: Path) -> list[str]:
         raise CheckError("packaging/macos/smoke.py could not be loaded")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    errors: list[str] = module.run(str(binary))
+    errors: list[str] = module.run(str(binary), version=project()["version"])
     return errors
 
 
 def _test_bundle(bundle: Path) -> None:
-    """Unpack the bundle as an installer would and smoke-test its binary."""
+    """Unpack the bundle as an installer would; smoke-test its binary."""
     with tempfile.TemporaryDirectory(prefix="play-store-mcp-mcpb-") as directory:
         unpacked = Path(directory) / "play-store-mcp"
         with zipfile.ZipFile(bundle) as archive:
@@ -226,5 +227,12 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _exit_on_signal(signum: int, _frame: object) -> None:
+    sys.exit(128 + signum)  # unlike the default action, this runs the cleanup
+
+
 if __name__ == "__main__":
+    for _signal in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(_signal) is not signal.SIG_IGN:  # ignored under nohup
+            signal.signal(_signal, _exit_on_signal)
     sys.exit(main())
