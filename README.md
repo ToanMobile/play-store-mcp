@@ -382,6 +382,31 @@ Add to `.kiro/settings/mcp.json`:
 | `list_locale_coverage` | Locales with a listing, incomplete ones, and those missing from `target_locales` |
 | `list_store_image_specs` | Size, format and count requirements per image type, with the Google help page they come from |
 
+### Public Play Store Pages (opt-in, read-only)
+
+Off by default; set `PLAY_STORE_MCP_PUBLIC_STORE=1` to turn them on. They need no credentials.
+
+| Tool | Description |
+| ---- | ----------- |
+| `get_public_listing` | Any app's public page: texts, developer, rating and star histogram, install bracket, price, version, dates, similar apps. `include_reviews=true` adds the ~20 reviews shown on the page, without author names |
+| `list_public_developer_apps` | Apps on the first page of a developer's public page |
+| `browse_public_category` | App groups Google shows on a category page (recommendations, not charts) |
+
+Read this before turning them on:
+
+- There is no API for this data. The server reads the web pages, so the tools can break whenever
+  Google changes them. They then return an error, not an empty result.
+- [Google's terms](https://policies.google.com/terms) forbid automated access that goes against
+  robots.txt. The server checks `play.google.com/robots.txt` before its first request and every 24
+  hours, requests only pages it allows, identifies itself as `play-store-mcp`, and sends one request a
+  second at most. Whether your use is allowed is still yours to judge.
+- **Not available:** store search and keyword ranks, autocomplete suggestions, top charts and the full
+  review list of an app. They are served from `/store/search` and `/_/`, which robots.txt disallows.
+  For the review history and search terms of your own app, use `get_review_history` and
+  `get_stats_report`.
+- Ratings are those of the chosen country's store. `approximate_installs` is an undocumented number in
+  the page data; for your own app, use the installs report.
+
 ### Any GET Method
 
 | Tool | Description |
@@ -488,6 +513,7 @@ partial set of files.
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (path-traversal / arbitrary-write protection). Downloads are always confined; defaults to the working directory when unset | No (defaults to cwd); **recommended** for network/hosted deployments — the server warns if unset |
 | `PLAY_STORE_GCS_BUCKET` | Play bulk-reports bucket (`gs://pubsite_prod_rev_…`, from Play Console "Copy Cloud Storage URI") for the bulk report tools | Only for the bulk report tools |
 | `PLAY_STORE_MCP_DEFAULT_PACKAGE` | App used when a **read** tool is called without `package_name`. Write tools always need it, and requests with their own credentials never use the default | No |
+| `PLAY_STORE_MCP_PUBLIC_STORE` | `1` turns on the tools that read [public Play Store pages](#public-play-store-pages-opt-in-read-only) (default: off) | No |
 | `PLAY_STORE_MCP_CHANGES_IN_REVIEW` | What a commit does when the app has changes in review: `cancel` cancels that review and submits everything (Google's default), `error` refuses the commit. An unknown value counts as `error` | No |
 | `PLAY_STORE_MCP_FAILURE_LOG` | Set to `1` to append failed tool calls to a JSON-lines file. Arguments named like secrets (tokens, credentials, keys) are redacted; other arguments are written | No (default: off) |
 | `PLAY_STORE_MCP_FAILURE_LOG_PATH` | Path of that file; it is rotated at 5 MB | No (default: `~/.local/state/play-store-mcp/tool-failures.jsonl`) |
@@ -559,6 +585,7 @@ The adapted code was modified.
 ## 🙏 Acknowledgments
 
 - Connection recovery, failure log and reason codes are based on later versions of [lusky3/play-store-mcp](https://github.com/lusky3/play-store-mcp) (MIT), the project this is a fork of
+- The data positions in public Play Store pages follow [RankoR/google-play-scraper](https://github.com/RankoR/google-play-scraper) and [JoMingyu/google-play-scraper](https://github.com/JoMingyu/google-play-scraper) (both MIT); no code was copied
 - Inspired by [antoniolg/play-store-mcp](https://github.com/antoniolg/play-store-mcp) (Kotlin)
 - Built with the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 - Uses the [Google Play Developer API](https://developers.google.com/android-publisher)

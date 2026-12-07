@@ -28,7 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from play_store_mcp import api_get, aso, doctor, failure_log, guides
+from play_store_mcp import api_get, aso, doctor, failure_log, guides, public_store
 from play_store_mcp.analytics_client import AnalyticsDataClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
@@ -464,6 +464,7 @@ def server_config() -> str:
             "bulk_reports_bucket_configured": bool(os.environ.get(BUCKET_ENV, "").strip()),
             "default_package_configured": configured_package() is not None,
             "failure_log_enabled": failure_log.enabled(),
+            "public_store_enabled": public_store.enabled(),
             "changes_in_review": changes_in_review_behavior() or "Google default (cancel review)",
         }
     )
@@ -538,6 +539,97 @@ def play_api_get(
         return api_get.call(client, api, method, arguments)
 
     return _report_errors(_call)
+
+
+# =============================================================================
+# Public Play Store pages (opt-in, no credentials)
+# =============================================================================
+
+
+def _public_store(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run a public store call if the operator turned the feature on."""
+    if not public_store.enabled():
+        return {
+            "error": (
+                "Reading public Play Store pages is turned off. The person who runs this server "
+                f"can turn it on with {public_store.PUBLIC_STORE_ENV}=1; the README explains the "
+                "limits."
+            )
+        }
+    return _report_errors(call)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_public_listing(
+    package_name: str,
+    country: str = "us",
+    language: str = "en",
+    include_reviews: bool = False,
+) -> dict[str, Any]:
+    """Read the public Play Store page of any app, including competitors.
+
+    Off unless the server runs with PLAY_STORE_MCP_PUBLIC_STORE=1. Reads the
+    web page, not an API, so it can stop working when Google changes the page.
+    For your own app's listing text use get_listing; for exact installs use
+    get_stats_report.
+
+    A null value was not on the page; it is not zero. score and
+    rating_histogram depend on the country, while rating_count was the same in
+    the countries checked, so do not add up counts of several countries. Dates
+    are in UTC and can differ by a day from the page. installs is the
+    bracket Google displays; approximate_installs is an undocumented number
+    in the page data. contains_ads is false when the page does not mention ads.
+
+    Args:
+        package_name: App package name
+        country: Two-letter country code of the store (default us)
+        language: Language code of the page (default en)
+        include_reviews: Add the reviews shown on the page: about 20, chosen by
+            Google, of any age. This is a sample, not the review history
+
+    Returns:
+        Texts, developer, category, rating, installs, price, version, dates and
+        related_groups (similar apps and apps by the same developer)
+    """
+    return _public_store(
+        lambda: public_store.listing(package_name, country, language, include_reviews)
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_public_developer_apps(
+    developer_id: str, country: str = "us", language: str = "en"
+) -> dict[str, Any]:
+    """List the apps shown on any developer's public Play Store page.
+
+    Off unless the server runs with PLAY_STORE_MCP_PUBLIC_STORE=1. A developer
+    with many apps has more than the first page shows.
+
+    Args:
+        developer_id: developer_id from get_public_listing (a number or a name)
+        country: Two-letter country code of the store (default us)
+        language: Language code of the page (default en)
+    """
+    return _public_store(lambda: public_store.developer_apps(developer_id, country, language))
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def browse_public_category(
+    category: str, country: str = "us", language: str = "en"
+) -> dict[str, Any]:
+    """List the app groups on a public Play Store category page.
+
+    Off unless the server runs with PLAY_STORE_MCP_PUBLIC_STORE=1. These are
+    the groups Google recommends on the page, not the top charts: do not report
+    a position in a group as a chart rank.
+
+    Args:
+        category: Category id such as PRODUCTIVITY, FINANCE or GAME_PUZZLE
+            (category_id in get_public_listing)
+        country: Two-letter country code of the store (default us)
+        language: Language code of the page (default en)
+    """
+    return _public_store(lambda: public_store.category_apps(category, country, language))
 
 
 # =============================================================================

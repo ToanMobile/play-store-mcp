@@ -20,6 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is now `{reviews, count, truncated, untrusted_content_note}`, plus `warning`
 > when paging stopped early.
 
+### Added (fork) — public Play Store pages
+- `get_public_listing`, `list_public_developer_apps` and
+  `browse_public_category` read the public pages of any app. Off unless
+  `PLAY_STORE_MCP_PUBLIC_STORE=1`. They request only pages that
+  play.google.com/robots.txt allows, checked at run time, at most one a second
+  and without imitating a browser. A page that cannot be parsed is an error,
+  and a value missing from it is null.
+- Not added on purpose: store search, keyword ranks, autocomplete, top charts
+  and full review lists of other apps. robots.txt disallows their endpoints, and
+  Google's terms forbid automated access against it.
+
 ### Added (fork) — robustness, read utilities, ASO
 - `play_api_get`: any documented GET method of androidpublisher v3 or
   playdeveloperreporting v1beta1 by dotted name, checked against the bundled

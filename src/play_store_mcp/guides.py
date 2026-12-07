@@ -24,6 +24,9 @@ months: `get_review_history`.
 - Installs, rating history, Store listing visitors, search terms and earnings exist in no Play \
 API, only in the monthly bulk reports: run `check_reports_access`, then `get_stats_report` or \
 `get_financial_report`.
+- Other developers' apps: `get_public_listing`, `list_public_developer_apps` and \
+`browse_public_category` read public store pages. They are off unless the operator enabled them. \
+Search results, keyword ranks and top charts are not available.
 - Anything without its own tool: `play_api_get` runs any documented GET method.
 
 Rules:
