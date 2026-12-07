@@ -103,6 +103,12 @@ trap cleanup EXIT
 STAGED="$STAGE/play-store-mcp"
 cat -- "$SRC" > "$STAGED"  # private copy: checked and installed from here
 
+if [[ "$SHA_GIVEN" -eq 0 && (-e "$SRC.sha256" || -L "$SRC.sha256") && ! -f "$SRC.sha256" ]]; then
+  # Present but not a regular file (directory, FIFO, dangling link): it is
+  # still "a sidecar that is present", so never treat it as absent.
+  echo "install.sh: checksum file is not a regular file: $SRC.sha256" >&2
+  exit 2
+fi
 if [[ "$SHA_GIVEN" -eq 0 && -f "$SRC.sha256" ]]; then
   # Exactly one line, as shasum writes it: "<64 hex>" optionally followed
   # by two spaces (or " *") and a name, ending in at most one newline.

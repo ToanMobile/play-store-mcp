@@ -28,7 +28,6 @@ INSTALL = PACKAGING / "install.sh"
 BUILD = PACKAGING / "build.sh"
 SMOKE = PACKAGING / "smoke.py"
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
 
 def _run(script: Path, *args: str, cwd: Path, env: dict[str, str] | None = None):
@@ -230,8 +229,7 @@ def test_install_installs_the_bytes_it_verified(tmp_path, binary):
     # A shasum that swaps the source file right after hashing: the installed
     # file must still be the verified bytes, i.e. the private staged copy.
     real_shasum = shutil.which("shasum")
-    if real_shasum is None:
-        pytest.skip("needs shasum")
+    assert real_shasum is not None, "macOS ships shasum"
     fake_bin = tmp_path / "fakebin"
     fake_bin.mkdir()
     _write_exe(
@@ -251,6 +249,21 @@ def test_install_installs_the_bytes_it_verified(tmp_path, binary):
     assert (tmp_path / "bin" / "play-store-mcp").read_bytes() == original
 
 
+@pytest.mark.parametrize("kind", ["directory", "dangling-link", "fifo"])
+def test_install_irregular_sidecar_is_never_ignored(tmp_path, binary, kind):
+    sidecar = Path(f"{binary}.sha256")
+    if kind == "directory":
+        sidecar.mkdir()
+    elif kind == "dangling-link":
+        sidecar.symlink_to(tmp_path / "missing")
+    else:
+        os.mkfifo(sidecar)
+    result = _run(INSTALL, "--skip-checksum", str(binary), "bin", cwd=tmp_path)
+    assert result.returncode == 2
+    assert "not a regular file" in result.stderr
+    assert not (tmp_path / "bin").exists()
+
+
 def test_install_dir_that_is_a_file_exits_2(tmp_path, binary):
     (tmp_path / "bin").write_text("a file")
     result = _run(INSTALL, "--skip-checksum", str(binary), "bin", cwd=tmp_path)
@@ -258,8 +271,8 @@ def test_install_dir_that_is_a_file_exits_2(tmp_path, binary):
     assert "not a directory" in result.stderr
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
 def test_install_dir_not_writable_exits_2(tmp_path, binary):
+    assert os.geteuid() != 0, "run the suite as a normal user: root can write anywhere"
     locked = tmp_path / "locked"
     locked.mkdir()
     locked.chmod(0o500)
@@ -669,6 +682,8 @@ def test_smoke_cli_exit_status(fake_server):
 SERVER_SCRIPT = Path(sys.executable).parent / "play-store-mcp"
 
 
-@pytest.mark.skipif(not SERVER_SCRIPT.exists(), reason="console script not installed")
 def test_smoke_passes_against_the_real_server():
+    # Pins smoke.py's tool names and messages to the real server (the fake
+    # servers above only mirror smoke.py's own assumptions).
+    assert SERVER_SCRIPT.exists(), "install the package (uv sync) to get the console script"
     assert _load_smoke().run(str(SERVER_SCRIPT)) == []
