@@ -58,12 +58,20 @@ packaging/macos/build.sh            # -> dist/play-store-mcp-macos-arm64 (or -x8
 packaging/macos/install.sh dist/play-store-mcp-macos-arm64   # -> ~/.local/bin/play-store-mcp
 ```
 
-The build smoke-tests the binary over stdio (tool list, a tool call, code-mode)
-without credentials. The binary is about 56 MB, ad-hoc signed and **not
-notarized**: `install.sh` removes the quarantine flag a browser download adds,
-otherwise Gatekeeper blocks it (or right-click → Open once). Startup is about
-2 s (it unpacks itself on each launch), roughly 1 s more than a venv install.
-`install.sh` prints the `.mcp.json` entry to use.
+The build pins dependencies to `uv.lock`, builds in a temporary directory and
+moves the binary to `dist/` only after a smoke test passes over stdio: tool
+list, a tool call reaching the server, a write tool blocked by read-only mode,
+and code-mode. The smoke test runs without credentials, with an empty
+temporary `HOME`, and every step has a timeout. A `<binary>.sha256` file is
+written next to the binary.
+
+`install.sh` checks the SHA-256 (`--sha256 HEX`, or the `.sha256` file next to
+the binary; `--skip-checksum` to install without one), copies the binary with
+mode 0755 and prints the `.mcp.json` entry to use, with read-only mode on.
+The binary is about 56 MB, **ad-hoc signed and not notarized**: `install.sh`
+removes the quarantine flag a browser download adds, otherwise Gatekeeper
+blocks it (or right-click → Open once). Startup is about 2 s (it unpacks
+itself on each launch), roughly 1 s more than a venv install.
 
 #### Using uvx (Recommended)
 

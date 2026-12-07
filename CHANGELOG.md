@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials; `packaging/macos/install.sh` installs it to `~/.local/bin`,
   clears the download quarantine flag and prints an `.mcp.json` entry.
   Measured on arm64: 56 MB, ~2 s to a ready MCP server, code-mode works.
+  The binary is **ad-hoc signed, not notarized**.
+- The build uses `uv sync --locked`, builds in a temp directory and publishes
+  to `dist/` only after the smoke test passes, then writes `<binary>.sha256`.
+  The smoke test has timeouts, an isolated empty `HOME`/gcloud config, and
+  checks that read-only mode blocks a write tool.
+- `install.sh` verifies the SHA-256 (`--sha256` or the `.sha256` file;
+  `--skip-checksum` to opt out) before clearing quarantine, resolves a
+  relative install dir to an absolute path, JSON-escapes it in the printed
+  config, and exits 2 on usage errors or a missing file, 3 on a mismatch.
 
 ### Added (fork) — Android Vitals
 - Every metric set of the Play Developer Reporting API v1beta1 is now
