@@ -464,6 +464,21 @@ def test_freshness_failure_falls_back_to_yesterday(error):
             }
         },
         {"freshnessInfo": {"freshnesses": [{"aggregationPeriod": "HOURLY"}]}},
+        {
+            "freshnessInfo": {
+                "freshnesses": [
+                    {
+                        "aggregationPeriod": "DAILY",
+                        "latestEndTime": {
+                            "year": 2026,
+                            "month": 1,
+                            "day": 1,
+                            "timeZone": "America/Los_Angeles",
+                        },
+                    }
+                ]
+            }
+        },
     ],
 )
 @pytest.mark.usefixtures("frozen_now")
@@ -647,6 +662,40 @@ def test_malformed_first_page_becomes_client_error(body):
     service, _resource = _mock_service(pages=[body])
     with pytest.raises(PlayStoreClientError, match="malformed response"):
         _client(service).query_metric_set(PKG, "crashrate")
+
+
+@pytest.mark.parametrize("token", [{"a": 1}, ["t"], 7])
+def test_non_string_page_token_is_malformed(token):
+    service, _resource = _mock_service(pages=[{"rows": [{"metrics": []}], "nextPageToken": token}])
+    with pytest.raises(PlayStoreClientError, match="nextPageToken is not a string"):
+        _client(service).query_metric_set(PKG, "crashrate")
+    service, _resource = _mock_service(
+        pages=[
+            {"rows": [{"metrics": []}], "nextPageToken": "p2"},
+            {"rows": [{"metrics": []}], "nextPageToken": token},
+        ]
+    )
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
+    assert len(out["rows"]) == 1  # the malformed page's rows are not kept
+    assert out["truncated"] is True
+    assert "nextPageToken is not a string" in out["warning"]
+
+
+def test_parse_rows_skips_malformed_entries():
+    rows = rc._parse_reporting_rows(
+        [
+            {"dimensions": "x", "metrics": None},
+            {"dimensions": ["x", {"dimension": 5}], "metrics": [1, {"metric": None}]},
+            {
+                "startTime": "bad",
+                "dimensions": [{"dimension": "versionCode", "int64Value": "10"}],
+                "metrics": [{"metric": "crashRate", "decimalValue": {"value": "0.5"}}],
+            },
+        ]
+    )
+    assert rows[0] == {"date": {}, "versionCode": None}
+    assert rows[1] == {"date": {}, "versionCode": None}
+    assert rows[2] == {"date": {}, "versionCode": "10", "crashRate": 0.5}
 
 
 def test_malformed_later_page_keeps_collected_rows():

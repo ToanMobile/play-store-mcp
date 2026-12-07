@@ -221,6 +221,11 @@ def _date_parts(dt: datetime) -> dict[str, int]:
     return {"year": dt.year, "month": dt.month, "day": dt.day}
 
 
+def _dict_items(value: Any) -> list[dict[str, Any]]:
+    """The dict entries of ``value`` if it is a list, else nothing."""
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
 def _parse_reporting_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten the timelineSpec dimension/metric rows returned by a vitals query.
 
@@ -230,14 +235,17 @@ def _parse_reporting_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     parsed = []
     for row in rows:
+        # Entries not shaped as documented are skipped, not fatal.
         dims: dict[str, Any] = {
-            d.get("dimension"): d.get("stringValue") or d.get("int64Value")
-            for d in row.get("dimensions", [])
-            if d.get("dimension")
+            d["dimension"]: d.get("stringValue") or d.get("int64Value")
+            for d in _dict_items(row.get("dimensions"))
+            if isinstance(d.get("dimension"), str)
         }
         metrics: dict[str, Any] = {}
-        for m in row.get("metrics", []):
+        for m in _dict_items(row.get("metrics")):
             name = m.get("metric")
+            if not isinstance(name, str):
+                continue
             val = m.get("decimalValue") or m.get("int64Value")
             if isinstance(val, dict):
                 val = val.get("value")
@@ -249,7 +257,7 @@ def _parse_reporting_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             metrics[name] = val
         parsed.append(
             {
-                "date": row.get("startTime", {}),
+                "date": row.get("startTime") if isinstance(row.get("startTime"), dict) else {},
                 "versionCode": dims.pop("versionCode", None),
                 **dims,
                 **metrics,
@@ -371,6 +379,33 @@ def _validate_query(
     return spec, chosen_metrics, chosen_dims, period, build_filter(all_filters, allowed_dims)
 
 
+def _reason(exc: Exception) -> str:
+    if isinstance(exc, HttpError):
+        return str(exc.reason)
+    if isinstance(exc, _MalformedPageError):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
+
+
+class _MalformedPageError(ValueError):
+    """A 200 response whose body is not shaped as the API documents."""
+
+
+def _split_page(resp: Any, key: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Items and next token of one page; _MalformedPageError if mis-shaped."""
+    if not isinstance(resp, dict):
+        raise _MalformedPageError("malformed response: not a JSON object")
+    page = resp.get(key)
+    if page is None:
+        page = []
+    if not isinstance(page, list) or not all(isinstance(i, dict) for i in page):
+        raise _MalformedPageError(f"malformed response: {key!r} is not a list of objects")
+    token = resp.get("nextPageToken") or None
+    if token is not None and not isinstance(token, str):
+        raise _MalformedPageError("malformed response: nextPageToken is not a string")
+    return page, token
+
+
 @dataclass
 class _Pages:
     """What ``ReportingClient._paginate`` collected and why it stopped."""
@@ -419,8 +454,11 @@ def _parse_freshness(
         except ValueError:
             return None
         tz = end.get("timeZone")
-        tz_ok = isinstance(tz, dict) and isinstance(tz.get("id"), str)
-        return when, (cast("dict[str, str]", tz) if tz_ok else None)
+        if tz is None:
+            return when, None
+        if not (isinstance(tz, dict) and isinstance(tz.get("id"), str)):
+            return None  # mistyped field: fall back like any malformed payload
+        return when, cast("dict[str, str]", tz)
     return None
 
 
@@ -575,31 +613,19 @@ class ReportingClient:
         for _ in range(max_pages):
             try:
                 resp = self._execute(fetch(min(limit - len(pages.items), page_cap), token))
+                page, next_token = _split_page(resp, key)
             except (HttpError, PlayStoreClientError, ValueError, *_TRANSPORT_ERRORS) as e:
-                # ValueError: an undecodable response body.
-                reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
+                # ValueError: an undecodable or malformed response body.
                 if not pages.items:
                     if isinstance(e, PlayStoreClientError):
                         raise
                     self._logger.exception(f"{what} failed", error=str(e))
-                    raise PlayStoreClientError(f"Failed to {what}: {reason}") from e
+                    raise PlayStoreClientError(f"Failed to {what}: {_reason(e)}") from e
                 self._logger.warning(f"{what}: later page failed; partial result", error=str(e))
                 pages.next_token = token
-                pages.warning = f"Stopped after {len(pages.items)} items: {reason}"
-                return pages
-            page = resp.get(key) if isinstance(resp, dict) else None
-            if page is None and isinstance(resp, dict):
-                page = []
-            if not isinstance(page, list) or not all(isinstance(i, dict) for i in page):
-                reason = f"malformed response: {key!r} is not a list of objects"
-                if not pages.items:
-                    raise PlayStoreClientError(f"Failed to {what}: {reason}")
-                self._logger.warning(f"{what}: {reason}; partial result")
-                pages.next_token = token
-                pages.warning = f"Stopped after {len(pages.items)} items: {reason}"
+                pages.warning = f"Stopped after {len(pages.items)} items: {_reason(e)}"
                 return pages
             pages.items.extend(page)
-            next_token: str | None = resp.get("nextPageToken") or None
             pages.next_token = next_token
             if not next_token or len(pages.items) >= limit:
                 return pages
