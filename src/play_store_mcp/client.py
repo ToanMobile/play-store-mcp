@@ -132,8 +132,14 @@ DEFAULT_REGIONS_VERSION = "2022/02"
 # commit, ...) are only retried on 429 (throttled, so never applied).
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 _SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-# A POST that only calculates.
-_READING_POSTS = frozenset({"androidpublisher.monetization.convertRegionPrices"})
+# POSTs that only read or calculate.
+_READING_POSTS = frozenset(
+    {
+        "androidpublisher.monetization.convertRegionPrices",
+        "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.batchGet",
+        "androidpublisher.monetization.subscriptions.basePlans.offers.batchGet",
+    }
+)
 
 # Failures that never produced an HTTP response, typically a pooled keep-alive
 # connection that Google closed while idle (BrokenPipeError, ConnectionResetError,
@@ -403,6 +409,7 @@ _NEVER_SENT: tuple[type[Exception], ...] = (
     google.auth.exceptions.GoogleAuthError,
     httplib2.ServerNotFoundError,
     ConnectionRefusedError,
+    ssl.SSLCertVerificationError,
 )
 
 
@@ -410,7 +417,7 @@ def _failure_reason(error: Exception) -> str:
     """Google's reason, or what went wrong on the way to it."""
     if isinstance(error, HttpError):
         return str(error.reason)
-    if isinstance(error, google.auth.exceptions.GoogleAuthError):
+    if isinstance(error, _NEVER_SENT):
         return f"{type(error).__name__}: {error}"
     return f"no answer, {type(error).__name__}"
 
@@ -654,7 +661,10 @@ def _execute_once(request: Any, *, upload_http: Any = None) -> Any:
     """
     transport = getattr(request, "http", None) if upload_http is None else upload_http
     with _reconnect_after_failure(transport):
-        answer = request.execute() if upload_http is None else request.execute(http=upload_http)
+        try:
+            answer = request.execute(**({} if upload_http is None else {"http": upload_http}))
+        except UnicodeDecodeError as e:
+            raise MalformedAnswerError("malformed answer, not UTF-8") from e
         if isinstance(answer, bytes) and request.method not in _SAFE_HTTP_METHODS:
             answer = answer.decode(errors="replace")
             with contextlib.suppress(ValueError):

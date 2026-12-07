@@ -386,7 +386,9 @@ def test_an_outage_of_the_sign_in_service_does_not_ask_for_a_new_sign_in(admob):
     assert "admob-login" not in message
 
 
-@pytest.mark.parametrize("tail", [b"", b', {"error"', b', {"row": {"dimensionValues": {'])
+@pytest.mark.parametrize(
+    "tail", [b"", b', {"error"', b', {"row": {"dimensionValues": {', b', {"\xe1\xbb']
+)
 def test_a_body_that_breaks_off_is_an_error(admob, tail):
     body = json.dumps(_stream(ROW)[:-1]).encode().rstrip(b"]") + tail
     admob(networkReport=(200, body))

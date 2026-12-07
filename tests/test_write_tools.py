@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -316,10 +318,15 @@ async def test_batch_update_in_app_products(api: Api) -> None:
     assert result["skus"] == ["a", "b"]
 
 
-def test_in_app_product_fields_equal_the_discovery_document() -> None:
+def _publisher_discovery() -> dict[str, Any]:
     documents = resources.files("googleapiclient") / "discovery_cache" / "documents"
-    discovery = json.loads((documents / "androidpublisher.v3.json").read_text(encoding="utf-8"))
-    schema = discovery["schemas"]["InAppProduct"]["properties"]
+    document = (documents / "androidpublisher.v3.json").read_text(encoding="utf-8")
+    discovery: dict[str, Any] = json.loads(document)
+    return discovery
+
+
+def test_in_app_product_fields_equal_the_discovery_document() -> None:
+    schema = _publisher_discovery()["schemas"]["InAppProduct"]["properties"]
     managed, subscription = (
         client_module._IN_APP_PRODUCT_FIELDS,
         client_module._SUBSCRIPTION_FIELDS,
@@ -690,7 +697,13 @@ def _outcome(tool: str, arguments: dict[str, Any]) -> str:
 @pytest.mark.parametrize(("tool", "arguments", "write"), DIRECT_WRITES)
 @pytest.mark.parametrize(
     "failure",
-    [_error(500), TimeoutError("t"), ConnectionResetError("r"), (200, b"<html>proxy</html>")],
+    [
+        _error(500),
+        TimeoutError("t"),
+        ConnectionResetError("r"),
+        (200, b"<html>proxy</html>"),
+        (200, b"<html>caf\xe9</html>"),
+    ],
 )
 def test_older_direct_writes_report_an_unknown_outcome(
     api: Api, tool: str, arguments: dict[str, Any], write: tuple[str, str], failure: Any
@@ -709,6 +722,7 @@ def test_older_direct_writes_report_an_unknown_outcome(
         (RefreshError("invalid_grant: account not found"), "invalid_grant"),
         (httplib2.ServerNotFoundError("no DNS"), "no DNS"),
         (ConnectionRefusedError("closed port"), "closed port"),
+        (ssl.SSLCertVerificationError(1, "self-signed certificate"), "self-signed certificate"),
     ],
 )
 def test_a_write_that_was_refused_or_never_sent_is_a_plain_failure(
@@ -746,9 +760,21 @@ def test_calculating_prices_is_not_a_write(api: Api) -> None:
     assert "may have been applied" not in str(caught.value)
 
 
-async def test_a_commit_answered_by_a_proxy_is_unknown(api: Api) -> None:
+def test_reading_posts_equal_the_discovery_document() -> None:
+    def methods(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        yield from node.get("methods", {}).values()
+        for child in node.get("resources", {}).values():
+            yield from methods(child)
+
+    reading = re.compile(r"\.(batchGet|get|list|convertRegionPrices)$", re.IGNORECASE)
+    posts = {m["id"] for m in methods(_publisher_discovery()) if m["httpMethod"] == "POST"}
+    assert {name for name in posts if reading.search(name)} == client_module._READING_POSTS
+
+
+@pytest.mark.parametrize("body", [b"<html>sign in</html>", b"<html>caf\xe9</html>"])
+async def test_a_commit_answered_by_a_proxy_is_unknown(api: Api, body: bytes) -> None:
     api.answers["POST", f"{EDIT}/tracks"] = {}
-    api.answers["POST", f"{EDIT}:commit"] = (200, b"<html>sign in</html>")
+    api.answers["POST", f"{EDIT}:commit"] = (200, body)
     assert "may have been applied" in (await _call("create_track", track="team"))["error"]
 
 
