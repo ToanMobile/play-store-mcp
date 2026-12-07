@@ -251,6 +251,20 @@ def _parse_review(review_data: dict[str, Any]) -> Review | None:
     )
 
 
+def _split_review_page(response: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """Reviews and next page token of a reviews.list body; ValueError if mis-shaped."""
+    if isinstance(response, dict):
+        reviews = response.get("reviews") or []
+        paging = response.get("tokenPagination") or {}
+        if (
+            isinstance(reviews, list)
+            and all(isinstance(review, dict) for review in reviews)
+            and isinstance(paging, dict)
+        ):
+            return reviews, paging.get("nextPageToken") or None
+    raise ValueError("malformed reviews.list response")
+
+
 class ReviewList(list[Review]):
     """Reviews plus whether paging stopped before the last one."""
 
@@ -1611,8 +1625,9 @@ class PlayStoreClient:
         page = 0
         for page in _pages_in_budget(MAX_REVIEW_PAGES):
             try:
-                result = self._execute(service.reviews().list(**kwargs))
-            except (HttpError, *_NETWORK_ERRORS) as e:
+                found, token = _split_review_page(self._execute(service.reviews().list(**kwargs)))
+            except (HttpError, ValueError, *_NETWORK_ERRORS) as e:
+                # ValueError: an undecodable or malformed response body.
                 reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
                 if not page:
                     self._logger.exception("Failed to fetch reviews", error=str(e))
@@ -1620,7 +1635,7 @@ class PlayStoreClient:
                 self._logger.warning("Later review page failed; partial result", error=str(e))
                 reviews.stop(reason, page)
                 break
-            for review_data in result.get("reviews", []):
+            for review_data in found:
                 review = _parse_review(review_data)
                 if review is not None and _review_matches(
                     review,
@@ -1630,7 +1645,6 @@ class PlayStoreClient:
                     unreplied_only=unreplied_only,
                 ):
                     reviews.append(review)
-            token = result.get("tokenPagination", {}).get("nextPageToken")
             if len(reviews) >= max_results:
                 reviews.truncated = bool(token) or len(reviews) > max_results
                 del reviews[max_results:]

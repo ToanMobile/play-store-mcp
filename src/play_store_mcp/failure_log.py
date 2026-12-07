@@ -14,9 +14,12 @@ source is never written.
 
 from __future__ import annotations
 
+import builtins
+import contextlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
     from fastmcp.server.middleware import CallNext, MiddlewareContext
     from fastmcp.tools import ToolResult
 
+if sys.platform != "win32":
+    import fcntl
+
 logger = structlog.get_logger(__name__)
 
 ENABLE_ENV = "PLAY_STORE_MCP_FAILURE_LOG"
@@ -43,8 +49,6 @@ MAX_ITEMS = 20
 MAX_DEPTH = 5
 # Secrets at least this long are removed wherever they occur in an error.
 _MIN_SUBSTRING = 8
-# Shorter source lines ("}", "x") say nothing and match too much.
-_MIN_SOURCE = 4
 
 # Argument names are compared lowercased with separators removed, so
 # purchase_token, purchaseToken and PURCHASE-TOKEN all match "token".
@@ -63,7 +67,7 @@ _REDACTED = "[redacted]"
 # Code-mode's ``execute`` takes its program in this argument. The program holds
 # the inner calls' arguments as literals, where names cannot be matched.
 _CODE_ARGUMENT = "code"
-_CODE_LITERAL_RE = re.compile(r"""['"]([^'"\n]{4,})['"]""")
+_OMITTED = "[omitted: the text can quote the program]"
 # pydantic: "[type=..., input_value=<repr, shortened>, input_type=str]"
 _INPUT_ECHO_RE = re.compile(r"input_value=.*?(?=, input_type=\w+\])", re.DOTALL)
 # Purchase tokens sit in the URL that Google's errors echo.
@@ -135,28 +139,27 @@ def _secret_values(value: Any, *, secret: bool = False) -> list[str]:
     return [found for item, is_secret in pairs for found in _secret_values(item, secret=is_secret)]
 
 
-def _without_source(text: str, code: str) -> str:
-    """Drop the lines of ``text`` that quote ``code``, and its string literals."""
-    source = [line.strip() for line in code.splitlines() if len(line.strip()) >= _MIN_SOURCE]
+def _code_error(text: str) -> str:
+    """What can be said about a failed code-mode program without quoting it.
 
-    def _quotes_source(line: str) -> bool:
-        line = line.strip()
-        return len(line) >= _MIN_SOURCE and (line in code or any(part in line for part in source))
-
-    text = "\n".join(line for line in text.splitlines() if not _quotes_source(line))
-    for literal in sorted(set(_CODE_LITERAL_RE.findall(code)), key=len, reverse=True):
-        text = text.replace(literal, _REDACTED)
-    return text
+    The text can hold any part of the program or a value computed from it. The
+    inner tool calls are logged on their own, with their arguments redacted, so
+    only the name of a built-in exception is kept.
+    """
+    for name in re.findall(r"\b[A-Z][A-Za-z]+\b", text):
+        builtin = getattr(builtins, name, None)
+        if isinstance(builtin, type) and issubclass(builtin, BaseException):
+            return f"{name}: {_OMITTED}"
+    return _OMITTED
 
 
 def _scrub_error(text: str, arguments: dict[str, Any]) -> str:
     """Remove secret argument values from an error message, then truncate it."""
+    if isinstance(arguments.get(_CODE_ARGUMENT), str):
+        return _code_error(text)
     # Validation errors echo inputs shortened in the middle, which no longer
     # match the value they came from, so the echo is removed as a whole.
     text = _INPUT_ECHO_RE.sub(f"input_value={_REDACTED}", text)
-    code = arguments.get(_CODE_ARGUMENT)
-    if isinstance(code, str):
-        text = _without_source(text, code)
     # Longest first, so a secret containing another one is removed whole.
     for secret in sorted(set(_secret_values(arguments)), key=len, reverse=True):
         if len(secret) >= _MIN_SUBSTRING:
@@ -192,6 +195,29 @@ def _result_failure(result: ToolResult) -> tuple[str, str] | None:
         if error is not None:
             return "returned_error", error
     return None
+
+
+def _needs_rotation(path: Path, extra: int) -> bool:
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return False
+    return size > 0 and size + extra > MAX_BYTES
+
+
+def _rotate(path: Path, extra: int) -> None:
+    """Move a full log to ``<name>.1``, once, however many servers share it."""
+    directory = os.open(path.parent, os.O_RDONLY) if sys.platform != "win32" else None
+    try:
+        if sys.platform != "win32" and directory is not None:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+        # Another server may have rotated it while this one waited.
+        if _needs_rotation(path, extra):
+            with contextlib.suppress(FileNotFoundError):
+                path.replace(path.with_name(path.name + ".1"))
+    finally:
+        if directory is not None:
+            os.close(directory)
 
 
 class FailureLogMiddleware(Middleware):
@@ -260,14 +286,13 @@ class FailureLogMiddleware(Middleware):
                 return
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                size = path.stat().st_size if path.exists() else 0
-                if size and size + len(line) > MAX_BYTES:
-                    path.replace(path.with_name(path.name + ".1"))
+                if _needs_rotation(path, len(line)):
+                    _rotate(path, len(line))
                 # 0o600: arguments may hold app data the operator didn't mean to share.
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "ab") as fh:
                     # The mode above only applies to a file it creates.
-                    if hasattr(os, "fchmod"):
+                    if sys.platform != "win32":
                         os.fchmod(fd, 0o600)
                     fh.write(line)
             except OSError as exc:

@@ -5,10 +5,13 @@ The failure-log tests follow lusky3/play-store-mcp's (MIT, #191).
 
 from __future__ import annotations
 
+import fcntl
 import http.client
 import json
+import os
 import ssl
 import stat
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -411,16 +414,26 @@ def _middleware():
     return failure_log, failure_log.FailureLogMiddleware()
 
 
-def test_code_mode_source_never_reaches_the_log(log_file):
+@pytest.mark.parametrize(
+    ("code", "error", "kept"),
+    [
+        ("f('gp', sku, 'SECRET99')", "ToolError: bad value SECRET99", None),
+        ("a = 'ab'; password = 'SECRET99'", "KeyError: nopeSECRET99", "KeyError"),
+        ("f({'p': 'SECRET99'}", "  f({'p': 'SECRET99'}\nSyntaxError: never closed", "SyntaxError"),
+        ("f(12345678)", "ValueError: 12345678", "ValueError"),
+    ],
+)
+def test_code_mode_source_never_reaches_the_log(log_file, code, error, kept):
     _, middleware = _middleware()
-    secret = "abcdefghijklmnop.AO-J1Oz"
-    params = SimpleNamespace(
-        name="execute", arguments={"code": f"await call_tool('x', {{'t': '{secret}'}})"}
-    )
-    middleware._record(params, "raised", f"line 1: {{'t': '{secret}'}} failed", 0.0)
-    text = log_file.read_text(encoding="utf-8")
-    assert secret not in text
-    assert "call_tool" not in text
+    params = SimpleNamespace(name="execute", arguments={"code": code})
+    middleware._record(params, "raised", error, 0.0, error_type="MontyRuntimeError")
+    [record] = _records(log_file)
+    text = json.dumps(record)
+    assert "SECRET99" not in text
+    assert "12345678" not in text
+    assert code not in text
+    assert record["error_type"] == "MontyRuntimeError"
+    assert record["error"].startswith(f"{kept}: [omitted" if kept else "[omitted")
 
 
 def test_secrets_nested_below_a_secret_name_are_scrubbed(log_file):
@@ -507,24 +520,6 @@ def test_short_and_numeric_secrets_are_scrubbed_as_whole_words(log_file, secret)
     params = SimpleNamespace(name="x", arguments={"password": secret})
     middleware._record(params, "raised", f"login failed for {secret}, not {secret}x", 0.0)
     assert _records(log_file)[0]["error"] == f"login failed for [redacted], not {secret}x"
-
-
-def test_source_lines_quoted_in_an_error_are_dropped(log_file):
-    _, middleware = _middleware()
-    code = "a = 1\nawait call_tool('x', {'password': 'hunter2', 'n': 4})"
-    error = (
-        'Traceback:\n  File "main.py", line 2\n'
-        "    await call_tool('x', {'password': 'hunter2', 'n': 4})\n"
-        "    call_tool('x', {'password': 'hunter2'\n"
-        "ToolError: bad value hunter2"
-    )
-    middleware._record(
-        SimpleNamespace(name="execute", arguments={"code": code}), "raised", error, 0.0
-    )
-    logged = _records(log_file)[0]["error"]
-    assert "hunter2" not in logged
-    assert "call_tool" not in logged
-    assert "ToolError: bad value [redacted]" in logged
 
 
 def test_existing_log_file_becomes_private(log_file):
@@ -623,3 +618,86 @@ def test_unfinished_escapes_do_not_swallow_words(text, expected):
     from play_store_mcp import text_safety
 
     assert text_safety.clean_text(text) == expected
+
+
+def test_every_user_written_review_field_is_cleaned():
+    review = {
+        "reviewId": "a",
+        "authorName": HOSTILE,
+        "comments": [
+            {"userComment": {"text": HOSTILE, "originalText": HOSTILE, "starRating": 1}},
+            {"developerComment": {"text": HOSTILE}},
+        ],
+    }
+    [got] = _client(FakeHttp((200, {"reviews": [review]}))).get_reviews(PKG)
+    assert got.author_name == CLEANED
+    assert got.comment == CLEANED
+    assert got.original_text == CLEANED
+    assert got.developer_reply == CLEANED
+
+
+MALFORMED = [
+    b"<html>proxy login</html>",
+    b"[1]",
+    b'{"reviews": "x"}',
+    b'{"reviews": ["x"]}',
+    b'{"tokenPagination": "x"}',
+]
+
+
+class RawHttp(FakeHttp):
+    """A FakeHttp whose scripted body may be raw bytes."""
+
+    def request(self, uri, method="GET", **kwargs):
+        response, body = super().request(uri, method, **kwargs)
+        raw = json.loads(body)
+        return response, raw["raw"].encode() if "raw" in raw else body
+
+
+@pytest.mark.parametrize("body", MALFORMED)
+def test_malformed_later_page_keeps_earlier_reviews(body):
+    transport = RawHttp((200, _page("a", token="t")), (200, {"raw": body.decode()}))
+    reviews = _client(transport).get_reviews(PKG)
+    assert [r.review_id for r in reviews] == ["a"]
+    assert reviews.truncated is True
+    assert "malformed" in reviews.warning
+
+
+@pytest.mark.parametrize("body", MALFORMED)
+def test_malformed_first_page_is_a_clean_error(body):
+    with pytest.raises(client_module.PlayStoreClientError, match="malformed"):
+        _client(RawHttp((200, {"raw": body.decode()}))).get_reviews(PKG)
+
+
+def test_log_rotated_by_another_process_keeps_logging(log_file, monkeypatch):
+    failure_log, middleware = _middleware()
+    params = SimpleNamespace(name="x", arguments={})
+    middleware._record(params, "raised", "first", 0.0)
+    monkeypatch.setattr(failure_log, "MAX_BYTES", 10)
+    with patch.object(failure_log.Path, "replace", side_effect=FileNotFoundError):
+        middleware._record(params, "raised", "second", 0.0)
+    monkeypatch.setattr(failure_log, "MAX_BYTES", 10_000)
+    middleware._record(params, "raised", "third", 0.0)
+    assert [r["error"] for r in _records(log_file)] == ["first", "second", "third"]
+
+
+def test_rotation_waits_for_other_processes_and_checks_the_size_again(log_file, monkeypatch):
+    failure_log, middleware = _middleware()
+    params = SimpleNamespace(name="x", arguments={})
+    middleware._record(params, "raised", "old" * 100, 0.0)
+    monkeypatch.setattr(failure_log, "MAX_BYTES", 400)
+    backup = log_file.with_name("failures.jsonl.1")
+    # Another process holds the lock and rotates before this one gets it.
+    other = os.open(log_file.parent, os.O_RDONLY)
+    fcntl.flock(other, fcntl.LOCK_EX)
+    worker = threading.Thread(target=middleware._record, args=(params, "raised", "new", 0.0))
+    worker.start()
+    worker.join(0.3)
+    assert worker.is_alive()
+    log_file.replace(backup)
+    log_file.write_text('{"error": "theirs"}\n')
+    os.close(other)
+    worker.join(5)
+    assert not worker.is_alive()
+    assert [r["error"] for r in _records(log_file)] == ["theirs", "new"]
+    assert "oldold" in backup.read_text()
