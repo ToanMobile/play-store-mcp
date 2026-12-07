@@ -625,13 +625,18 @@ def convert_region_prices(
 # "1e999999999" is rejected without building a billion-digit integer.
 _MAX_PRICE_DIGITS = 12
 _NANO = Decimal("1e-9")
+_PRICE_RE = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
 
 def _price_to_money(price: str) -> tuple[int, int]:
     """Split a non-negative decimal price string into Money units and nanos."""
     text = str(price).strip()
     if len(text) > 64:
-        raise PlayStoreClientError(f"Invalid price {price!r}; too long")
+        raise PlayStoreClientError(f"Invalid price {str(price)[:20]!r}...; too long")
+    # Plain ASCII decimals only: Decimal() would also take "1_000" and
+    # non-ASCII digits (fullwidth, Arabic-Indic, ...).
+    if not _PRICE_RE.fullmatch(text):
+        raise PlayStoreClientError(f"Invalid price {price!r}; expected e.g. 4.99")
     try:
         value = Decimal(text)
     except InvalidOperation as e:

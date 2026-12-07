@@ -326,6 +326,10 @@ def test_price_to_money(price, units, nanos):
         "1e12",
         "1e-999999999",
         "1" * 65,
+        "1_000",
+        "\uff14.\uff19\uff19",  # fullwidth 4.99
+        "\u0664.\u0669\u0669",  # Arabic-Indic 4.99
+        "4.99 USD",
     ],
 )
 def test_price_to_money_rejects_bad_values(price):
