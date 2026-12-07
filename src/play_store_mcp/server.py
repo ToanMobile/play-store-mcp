@@ -3643,6 +3643,11 @@ def update_listing(
         return blocked
     if title is full_description is short_description is video is None:
         return {"error": "Give at least one of title, full_description, short_description, video"}
+    try:
+        _validate_package_name(package_name)
+        _validate_language(language)
+    except PlayStoreClientError as e:
+        return {"error": str(e)}
     client = get_client_from_context()
 
     result = client.update_listing(
@@ -3694,22 +3699,15 @@ def delete_listing(
         _validate_package_name(package_name)
         _validate_language(language)
         client = get_client_from_context()
-        listings = {
-            item.language: item.model_dump() for item in client.list_all_listings(package_name)
-        }
+        listings = {item.language: item for item in client.list_all_listings(package_name)}
         if language not in listings:
             return {"error": f"There is no {language} listing. Languages: {', '.join(listings)}"}
         listing = listings[language]
-        subject = {"package_name": package_name, "listing": listing}
-        pending = _confirm(
-            "delete_listing",
-            subject,
-            confirm_token,
-            lambda: {"package_name": package_name, "listing": listing},
-        )
+        subject = {"package_name": package_name, "listing": listing.model_dump()}
+        pending = _confirm("delete_listing", subject, confirm_token, lambda: subject)
         if pending is not None:
             return pending
-        client.delete_listing(package_name, language)
+        client.delete_listing(package_name, listing)
         return {"success": True, "package_name": package_name, "deleted_language": language}
 
     return _report_errors(_delete)
@@ -3734,19 +3732,19 @@ def delete_all_listings(package_name: str, confirm_token: str | None = None) -> 
     def _delete() -> dict[str, Any]:
         _validate_package_name(package_name)
         client = get_client_from_context()
-        listings = [item.model_dump() for item in client.list_all_listings(package_name)]
-        titles = {item["language"]: item["title"] for item in listings}
+        listings = client.list_all_listings(package_name)
+        titles = {item.language: item.title for item in listings}
         if not titles:
             return {"error": "The app has no store listings"}
         pending = _confirm(
             "delete_all_listings",
-            {"package_name": package_name, "listings": listings},
+            {"package_name": package_name, "listings": [item.model_dump() for item in listings]},
             confirm_token,
             lambda: {"package_name": package_name, "languages": titles},
         )
         if pending is not None:
             return pending
-        client.delete_all_listings(package_name)
+        client.delete_all_listings(package_name, listings)
         return {"success": True, "package_name": package_name, "deleted_languages": list(titles)}
 
     return _report_errors(_delete)
@@ -3788,6 +3786,8 @@ def update_app_details(
                 "error": "Give at least one of contact_email, contact_phone, contact_website, "
                 "default_language"
             }
+        if contact_email is not None:
+            _require_text(contact_email=contact_email)
         if default_language is not None:
             _validate_language(default_language, "default_language")
         details = get_client_from_context().update_app_details(package_name, fields)
@@ -5122,7 +5122,9 @@ def review_refund(
         def _preview() -> dict[str, Any]:
             return {
                 "package_name": package_name,
-                "order": client.get_order(package_name, order_id).model_dump(),
+                "order": client.get_order(package_name, order_id).model_dump(
+                    mode="json", exclude={"purchase_token"}
+                ),
                 "refund_preference": preference,
                 "sample_content_provided": sample_content_provided,
                 "consumption_percentage": consumption_percentage,

@@ -5,9 +5,11 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import socket
 import subprocess
 import sys
-from typing import Any
+import threading
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 from urllib.parse import unquote, urlsplit
 
@@ -18,6 +20,9 @@ from fastmcp import Client
 import play_store_mcp.client as client_module
 from play_store_mcp import server
 from tests.fake_transport import publisher
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 PKG = "com.example.app"
 ROOT = f"/androidpublisher/v3/applications/{PKG}"
@@ -128,12 +133,16 @@ def test_writes_need_permission_and_read_only_wins(
     assert server.READ_ONLY is expected
 
 
-@pytest.mark.parametrize(("allow", "expected"), [(None, "True"), ("1", "False")])
-def test_default_holds_without_main(allow: str | None, expected: str) -> None:
-    hidden = ("PLAY_STORE_MCP_READ_ONLY", "PLAY_STORE_MCP_ALLOW_WRITES")
-    env = {key: value for key, value in os.environ.items() if key not in hidden}
-    if allow:
-        env["PLAY_STORE_MCP_ALLOW_WRITES"] = allow
+@pytest.mark.parametrize(
+    ("allow", "read_only", "expected"),
+    [(None, None, "True"), ("1", None, "False"), ("1", "1", "True"), ("1", "enabled", "True")],
+)
+def test_default_holds_without_main(
+    allow: str | None, read_only: str | None, expected: str
+) -> None:
+    settings = {"PLAY_STORE_MCP_ALLOW_WRITES": allow, "PLAY_STORE_MCP_READ_ONLY": read_only}
+    env = {key: value for key, value in os.environ.items() if key not in settings}
+    env |= {key: value for key, value in settings.items() if value}
     code = "from play_store_mcp import server; print(server.READ_ONLY)"
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
@@ -301,7 +310,11 @@ def dangerous(api: Api, monkeypatch: pytest.MonkeyPatch) -> Api:
     api.answers["DELETE", DELETE_ONE] = {}
     api.answers["DELETE", DELETE_ALL] = {}
     api.answers["POST", REFUND_PATH] = {}
-    api.answers["GET", f"{ROOT}/orders/GPA.1"] = {"orderId": "GPA.1", "state": "PROCESSED"}
+    api.answers["GET", f"{ROOT}/orders/GPA.1"] = {
+        "orderId": "GPA.1",
+        "state": "PROCESSED",
+        "purchaseToken": "purchase-secret",
+    }
     return api
 
 
@@ -354,6 +367,28 @@ async def test_changed_listing_needs_a_new_confirmation(
     changed = [LISTINGS[0], {**LISTINGS[1], "title": "Khác"}]
     dangerous.answers["GET", f"{EDIT}/listings"] = {"listings": changed}
     assert "error" in await _call(tool, **arguments, confirm_token=token)
+    assert dangerous.commits == 0
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"), [("delete_listing", {"language": "vi"}), ("delete_all_listings", {})]
+)
+async def test_listing_changed_after_the_token_check_is_not_deleted(
+    dangerous: Api, monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, Any]
+) -> None:
+    token = (await _call(tool, **arguments))["confirm_token"]
+    redeem = server._confirmations.redeem
+
+    def change_then_redeem(*args: Any) -> bool:
+        changed = [LISTINGS[0], {**LISTINGS[1], "title": "Khác"}]
+        accepted: bool = redeem(*args)
+        dangerous.answers["GET", f"{EDIT}/listings"] = {"listings": changed}
+        return accepted
+
+    monkeypatch.setattr(server._confirmations, "redeem", change_then_redeem)
+    result = await _call(tool, **arguments, confirm_token=token)
+    assert "changed" in result["error"]
+    assert dangerous.count("DELETE", DELETE_ONE) == dangerous.count("DELETE", DELETE_ALL) == 0
     assert dangerous.commits == 0
 
 
@@ -430,6 +465,29 @@ async def test_commit_without_an_answer_is_reported_as_unknown(
     assert api.commits == 1
 
 
+@pytest.mark.parametrize("failure", [_error(503), TimeoutError("t"), ConnectionResetError("r")])
+async def test_unknown_commit_of_listings_and_notes(dangerous: Api, failure: Any) -> None:
+    track = f"{EDIT}/tracks/beta"
+    dangerous.answers["GET", DELETE_ONE] = LISTINGS[1]
+    dangerous.answers["PATCH", DELETE_ONE] = dangerous.answers["PUT", track] = {}
+    dangerous.answers["GET", track] = {"releases": [{"versionCodes": ["1"]}]}
+    tokens = {
+        tool: (await _call(tool, **arguments))["confirm_token"]
+        for tool, arguments, _ in DANGEROUS[:2]
+    }
+    dangerous.answers["POST", f"{EDIT}:commit"] = failure
+    results = [
+        await _call("update_listing", language="vi", title="x"),
+        await _call(
+            "update_release_notes", track="beta", version_code=1, release_notes={"vi": "x"}
+        ),
+        await _call("delete_listing", language="vi", confirm_token=tokens["delete_listing"]),
+        await _call("delete_all_listings", confirm_token=tokens["delete_all_listings"]),
+    ]
+    assert all("may have been applied" in result["error"] for result in results)
+    assert dangerous.commits == 4
+
+
 async def test_refused_commit_is_a_plain_failure(api: Api) -> None:
     api.answers["PATCH", f"{EDIT}/details"] = {}
     api.answers["POST", f"{EDIT}:commit"] = _error(400)
@@ -457,6 +515,77 @@ async def test_direct_posts_are_sent_once(dangerous: Api, failure: Any) -> None:
     assert [dangerous.count("POST", p) for p in (acknowledge, batch, REFUND_PATH)] == [1, 1, 1]
 
 
+class DroppingServer:
+    """Reads each request, then closes the connection without answering.
+
+    With ``keep_first`` it answers the first request of a connection and drops
+    the second, as a server does with an idle connection.
+    """
+
+    def __init__(self, *, keep_first: bool = False) -> None:
+        self.keep_first = keep_first
+        self.requests: list[str] = []
+        self.socket = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.socket.getsockname()[1]}"
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:
+                return
+            with connection:
+                for answer in (True, False) if self.keep_first else (False,):
+                    data = connection.recv(65536)
+                    if not data:
+                        break
+                    self.requests.append(data.split(b" ", 1)[0].decode())
+                    if answer:
+                        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+
+@pytest.fixture
+def dropping(request: pytest.FixtureRequest) -> Iterator[DroppingServer]:
+    running = DroppingServer(keep_first=getattr(request, "param", False))
+    yield running
+    running.socket.close()
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_transport_sends_a_write_once(dropping: DroppingServer, method: str) -> None:
+    http = client_module._new_http(5)
+    with pytest.raises(OSError):
+        http.request(f"{dropping.url}/refund", method, body="{}")
+    assert dropping.requests == [method]
+
+
+@pytest.mark.parametrize("dropping", [True], indirect=True)
+def test_write_does_not_use_an_idle_connection(dropping: DroppingServer) -> None:
+    http = client_module._new_http(5)
+    for _ in range(3):
+        assert http.request(f"{dropping.url}/x", "GET")[0].status == 200
+        assert http.request(f"{dropping.url}/x", "POST", body="{}")[0].status == 200
+    assert dropping.requests.count("POST") == 3
+
+
+def test_api_clients_use_that_transport(
+    _mock_credentials: MagicMock, _mock_service: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made: list[float] = []
+
+    def new_http(timeout: float) -> httplib2.Http:
+        made.append(timeout)
+        return httplib2.Http(timeout=timeout)
+
+    monkeypatch.setattr(client_module, "_new_http", new_http)
+    client = client_module.PlayStoreClient(credentials_json={"type": "service_account"})
+    client._get_service()
+    client._get_upload_http()
+    assert len(made) == 2
+
+
 # --- AC-5: update_listing keeps what it was not given --------------------------
 
 
@@ -480,6 +609,7 @@ async def test_update_listing_stops_when_the_listing_cannot_be_read(api: Api, fa
     api.answers["GET", DELETE_ONE] = failure
     assert (await _call("update_listing", language="vi", title="Mới"))["success"] is False
     assert {method for method, path, _ in api.sent if path == DELETE_ONE} == {"GET"}
+    assert api.count("DELETE", EDIT) == 1
     assert api.commits == 0
 
 
@@ -490,6 +620,14 @@ async def test_update_listing_stops_when_the_listing_cannot_be_read(api: Api, fa
     ("tool", "arguments", "named"),
     [
         ("update_listing", {"language": "vi"}, "title"),
+        ("update_listing", {"language": "", "title": "x"}, "language"),
+        ("update_listing", {"language": "vi/../x", "title": "x"}, "language"),
+        ("update_app_details", {"contact_email": " "}, "contact_email"),
+        (
+            "update_release_notes",
+            {"track": "beta", "version_code": 0, "release_notes": {"vi": "x"}},
+            "version_code",
+        ),
         ("update_app_details", {}, "contact_email"),
         ("update_app_details", {"default_language": "../x"}, "default_language"),
         ("create_track", {"track": "production"}, "production"),

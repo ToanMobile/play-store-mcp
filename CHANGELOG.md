@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   undone), methods Google marks as deprecated, and the methods for third-party
   app stores.
 
+### Fixed (fork) — writes could be sent twice
+- When Google closed a connection without answering, the HTTP library sent the
+  request again by itself, including refunds, commits and review replies. Requests
+  that are not safe to repeat are now sent once, on a fresh connection.
+
 ### Fixed (fork) — `update_listing` lost data
 - It cleared the video when `video` was not given, and replaced the texts that
   were not given with empty ones when the current listing could not be read. It now

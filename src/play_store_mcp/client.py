@@ -352,6 +352,11 @@ def _require_text(**values: str) -> None:
 _UNKNOWN_OUTCOME = "The change may have been applied: read the current state before trying again."
 
 
+_LISTINGS_CHANGED = (
+    "The listings changed after the preview, so nothing was deleted. Ask for a new preview."
+)
+
+
 def _outcome_unknown(error: BaseException) -> bool:
     """Whether a write that failed like this may still have taken effect."""
     if isinstance(error, HttpError):
@@ -486,6 +491,44 @@ def _reconnect_after_failure(transport: Any) -> Iterator[None]:
                 close()
             logger.warning("Connection failed; dropped pooled connections", error=type(e).__name__)
         raise
+
+
+class _SentOnce:
+    """An HTTP connection whose lost answer does not make httplib2 send again."""
+
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
+
+    def getresponse(self) -> Any:
+        try:
+            return self._connection.getresponse()
+        except (http.client.BadStatusLine, http.client.ResponseNotReady) as e:
+            # httplib2 takes these as "stale connection, send again".
+            raise ConnectionAbortedError("the connection closed without an answer") from e
+
+
+class _Http(httplib2.Http):
+    """httplib2, but a request that must not run twice is sent once.
+
+    httplib2 repeats any request, a refund too, when the server closes the
+    connection without an answer. For non-idempotent methods that is turned off,
+    and they get a fresh connection, because one that was idle may be dead.
+    """
+
+    def _conn_request(
+        self, conn: Any, request_uri: str, method: str, body: Any, headers: Any
+    ) -> Any:
+        if method.upper() not in _IDEMPOTENT_HTTP_METHODS:
+            conn.close()
+            conn = _SentOnce(conn)
+        return super()._conn_request(conn, request_uri, method, body, headers)
+
+
+def _new_http(timeout: float) -> httplib2.Http:
+    return _Http(timeout=timeout)
 
 
 def _execute_once(request: Any, *, upload_http: Any = None) -> Any:
@@ -797,9 +840,7 @@ class PlayStoreClient:
                 self._service = build(
                     "androidpublisher",
                     "v3",
-                    http=google_auth_httplib2.AuthorizedHttp(
-                        credentials, http=httplib2.Http(timeout=timeout)
-                    ),
+                    http=google_auth_httplib2.AuthorizedHttp(credentials, http=_new_http(timeout)),
                     cache_discovery=False,
                 )
                 self._logger.info("API client initialized successfully", timeout=timeout)
@@ -835,7 +876,7 @@ class PlayStoreClient:
         timeout = self._upload_timeout()
         self._logger.info("Initializing upload transport", timeout=timeout)
         self._upload_http = google_auth_httplib2.AuthorizedHttp(
-            self._credentials, http=httplib2.Http(timeout=timeout)
+            self._credentials, http=_new_http(timeout)
         )
         return self._upload_http
 
@@ -4645,6 +4686,23 @@ class PlayStoreClient:
             message=f"Successfully updated listing for {language}",
         )
 
+    def _read_listings(
+        self, service: AndroidPublisherResource, package_name: str, edit_id: str
+    ) -> list[Listing]:
+        result = self._execute(
+            service.edits().listings().list(packageName=package_name, editId=edit_id)
+        )
+        return [
+            Listing(
+                language=listing_data.get("language", ""),
+                title=listing_data.get("title"),
+                full_description=listing_data.get("fullDescription"),
+                short_description=listing_data.get("shortDescription"),
+                video=listing_data.get("video"),
+            )
+            for listing_data in result.get("listings", [])
+        ]
+
     def list_all_listings(self, package_name: str) -> list[Listing]:
         """List all store listings for all languages.
 
@@ -4659,22 +4717,7 @@ class PlayStoreClient:
         edit_id = self._create_edit(package_name)
 
         try:
-            result = self._execute(
-                service.edits().listings().list(packageName=package_name, editId=edit_id)
-            )
-
-            listings: list[Listing] = [
-                Listing(
-                    language=listing_data.get("language", ""),
-                    title=listing_data.get("title"),
-                    full_description=listing_data.get("fullDescription"),
-                    short_description=listing_data.get("shortDescription"),
-                    video=listing_data.get("video"),
-                )
-                for listing_data in result.get("listings", [])
-            ]
-
-            return listings
+            return self._read_listings(service, package_name, edit_id)
         except HttpError as e:
             self._logger.exception("Failed to list store listings", error=str(e))
             raise PlayStoreClientError(f"Failed to list store listings: {e.reason}") from e
@@ -6792,29 +6835,36 @@ class PlayStoreClient:
                 ),
             )
 
-    def delete_listing(self, package_name: str, language: str) -> None:
-        """Delete the store listing of one language."""
+    def delete_listing(self, package_name: str, expected: Listing) -> None:
+        """Delete one language's listing if it still equals ``expected``."""
+        language = expected.language
         self._logger.info("Deleting store listing", package_name=package_name, language=language)
-        with _write_errors("delete the listing"):
-            self._change_in_edit(
-                package_name,
-                lambda service, edit_id: self._execute(
-                    service.edits()
-                    .listings()
-                    .delete(packageName=package_name, editId=edit_id, language=language)
-                ),
+
+        def change(service: AndroidPublisherResource, edit_id: str) -> None:
+            if expected not in self._read_listings(service, package_name, edit_id):
+                raise PlayStoreClientError(_LISTINGS_CHANGED)
+            self._execute(
+                service.edits()
+                .listings()
+                .delete(packageName=package_name, editId=edit_id, language=language)
             )
 
-    def delete_all_listings(self, package_name: str) -> None:
-        """Delete the store listings of every language."""
+        with _write_errors("delete the listing"):
+            self._change_in_edit(package_name, change)
+
+    def delete_all_listings(self, package_name: str, expected: list[Listing]) -> None:
+        """Delete the listings of every language if they still equal ``expected``."""
         self._logger.info("Deleting all store listings", package_name=package_name)
-        with _write_errors("delete all listings"):
-            self._change_in_edit(
-                package_name,
-                lambda service, edit_id: self._execute(
-                    service.edits().listings().deleteall(packageName=package_name, editId=edit_id)
-                ),
+
+        def change(service: AndroidPublisherResource, edit_id: str) -> None:
+            if self._read_listings(service, package_name, edit_id) != expected:
+                raise PlayStoreClientError(_LISTINGS_CHANGED)
+            self._execute(
+                service.edits().listings().deleteall(packageName=package_name, editId=edit_id)
             )
+
+        with _write_errors("delete all listings"):
+            self._change_in_edit(package_name, change)
 
     def create_track(self, package_name: str, track: str, form_factor: str) -> dict[str, Any]:
         """Create a closed testing track."""
@@ -6863,6 +6913,8 @@ class PlayStoreClient:
         """Set the notes of the given languages on one release; keep everything else."""
         _validate_package_name(package_name)
         _validate_track_name(track)
+        if version_code < 1:
+            raise PlayStoreClientError("version_code must be positive")
         if not release_notes:
             raise PlayStoreClientError("release_notes must have at least one language")
         for language, text in release_notes.items():
