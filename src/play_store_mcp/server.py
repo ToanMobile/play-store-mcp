@@ -36,6 +36,7 @@ from play_store_mcp.client import (
     PlayStoreClientError,
 )
 from play_store_mcp.crashlytics_client import CrashlyticsClient
+from play_store_mcp.gcs_reports_client import GcsReportsClient
 from play_store_mcp.reporting_client import (
     DEFAULT_MAX_ROWS,
     METRIC_SETS,
@@ -212,6 +213,25 @@ def get_analytics_client_from_context() -> AnalyticsDataClient:
     return analytics_client
 
 
+def get_gcs_reports_client_from_context() -> GcsReportsClient:
+    """Resolve a GcsReportsClient (Play bulk reports bucket) for the current request.
+
+    Needs the devstorage.read_only scope, separate from the other clients'
+    scopes, so this is its own client/credential path.
+    """
+    per_request = _credentials_from_request_headers()
+    if per_request is not None:
+        return GcsReportsClient(credentials_json=per_request)
+
+    gcs_client: GcsReportsClient | None = _shared_state.get("gcs_reports_client")
+    if gcs_client is not None:
+        return gcs_client
+
+    gcs_client = GcsReportsClient()
+    _shared_state["gcs_reports_client"] = gcs_client
+    return gcs_client
+
+
 class AppState(TypedDict):
     """Shared state threaded through the FastMCP lifespan context.
 
@@ -228,6 +248,7 @@ class AppState(TypedDict):
     crashlytics_client: CrashlyticsClient | None
     bigquery_client: BigQueryClient | None
     analytics_client: AnalyticsDataClient | None
+    gcs_reports_client: GcsReportsClient | None
 
 
 # Shared fallback client, used when a request carries no per-request
@@ -241,6 +262,7 @@ _shared_state: AppState = {
     "crashlytics_client": None,
     "bigquery_client": None,
     "analytics_client": None,
+    "gcs_reports_client": None,
 }
 
 # Recommended minimum length for PLAY_STORE_MCP_ADMIN_TOKEN, below which
@@ -4805,6 +4827,199 @@ def analytics_run_realtime_report(
 
 
 # =============================================================================
+# Play bulk reports (Cloud Storage bucket pubsite_prod_rev_<id>, read-only)
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def check_reports_access(bucket: str | None = None) -> dict[str, Any]:
+    """Check that the Play reports bucket is configured and readable. Run this first.
+
+    Lists one object in each report directory (stats/, reviews/, earnings/,
+    sales/, financial-stats/, acquisition/) and reports which ones are
+    readable, so a missing account-level permission shows up as a clear
+    error instead of empty reports. Never raises.
+
+    Installs, ratings history, store-listing visitors and search terms,
+    earnings and sales are not in any Play REST API; Play Console only writes
+    them as monthly files to the developer's bucket. Set PLAY_STORE_GCS_BUCKET
+    from Play Console > Download reports > "Copy Cloud Storage URI". The
+    service account needs "View app information" (and, for earnings/sales,
+    "View financial data") set to Global; app-level grants do not reach the
+    bucket.
+
+    Args:
+        bucket: Bucket name (gs://pubsite_prod_rev_... accepted); defaults to
+            PLAY_STORE_GCS_BUCKET
+    """
+    return get_gcs_reports_client_from_context().check_access(bucket)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_report_objects(
+    kind: str,
+    month: str,
+    package_name: str | None = None,
+    bucket: str | None = None,
+) -> dict[str, Any]:
+    """List the bulk-report files for one report kind and month.
+
+    Shows each object's name, size, last update time and the dimension /
+    product id parsed from its name. Use it to see which dimensions exist
+    before calling get_stats_report.
+
+    Args:
+        kind: installs, ratings, crashes, store_performance, subscriptions,
+            retained_installers, buyers_7d, reviews, earnings or sales
+        month: Month as YYYY-MM
+        package_name: App package name (required except for earnings and sales)
+        bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
+    """
+    client = get_gcs_reports_client_from_context()
+    name = client.resolve_bucket(bucket)
+    found, truncated = client.find_report_objects(name, kind, month, package_name)
+    return {"bucket": name, "kind": kind, "objects": found, "truncated": truncated}
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_report_freshness(
+    package_name: str, month: str, bucket: str | None = None
+) -> dict[str, Any]:
+    """Which bulk reports exist for an app and month, and how fresh they are.
+
+    For every report kind: number of objects, their latest update time, the
+    dimensions present, and what the Play help page says about when that
+    month can be complete. A kind with no object is marked absent: a missing
+    file means "not published", never "zero".
+
+    Args:
+        package_name: App package name
+        month: Month as YYYY-MM
+        bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
+    """
+    return get_gcs_reports_client_from_context().freshness(bucket, package_name, month)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_stats_report(
+    kind: str,
+    package_name: str,
+    month: str,
+    dimension: str | None = None,
+    product_id: str | None = None,
+    group_by: str | None = None,
+    max_rows: int = 100,
+    bucket: str | None = None,
+) -> dict[str, Any]:
+    """Read one month of a Play statistics bulk report (installs, ratings, ...).
+
+    This is the only source of install counts and store-listing traffic:
+    the Play APIs expose neither. Kinds and their dimensions:
+    installs / ratings (app_version, carrier, country, device, language,
+    os_version), crashes (app_version, device, os_version),
+    store_performance (country, traffic_source: the traffic_source file has
+    Search term, UTM source and UTM campaign columns), subscriptions
+    (country; one file per product id), retained_installers and buyers_7d
+    (discontinued after August 2021).
+
+    Columns are returned as the file has them (normalized to snake_case).
+    aggregates gives sum/mean/min/max/first/last per numeric column: use sum
+    for daily counts, last or mean for "Current"/"Total" snapshots, averages
+    and rates. group_by sums numeric columns per value of a column (e.g.
+    group_by="search_term" on store_performance traffic_source).
+
+    Args:
+        kind: Report kind (see above)
+        package_name: App package name
+        month: Month as YYYY-MM
+        dimension: File breakdown; required when several exist (see
+            available_dimensions in the result)
+        product_id: Subscriptions only: read one product's file
+        group_by: Column to group by (normalized name, e.g. "country")
+        max_rows: Raw rows to include (1-1000, default 100)
+        bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
+    """
+    max_rows = max(1, min(max_rows, 1000))
+    return get_gcs_reports_client_from_context().stats_report(
+        bucket,
+        kind,
+        package_name,
+        month,
+        dimension=dimension,
+        product_id=product_id,
+        group_by=group_by,
+        max_rows=max_rows,
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_review_history(
+    package_name: str,
+    month: str,
+    min_rating: int | None = None,
+    max_rating: int | None = None,
+    max_rows: int = 100,
+    bucket: str | None = None,
+) -> dict[str, Any]:
+    """Reviews for any past month from the bulk reviews export.
+
+    get_reviews uses the Reviews API (reviews.list), which only returns
+    reviews from the last 7 days, only reviews with text, and allows 200 GET
+    requests per hour. This reads the monthly reviews_<package>_YYYYMM.csv
+    export instead: rating distribution, average, reply counts, and the
+    newest reviews (optionally filtered by star rating).
+
+    Args:
+        package_name: App package name
+        month: Month as YYYY-MM
+        min_rating: Keep reviews with at least this many stars (1-5)
+        max_rating: Keep reviews with at most this many stars (1-5)
+        max_rows: Reviews to include (1-1000, default 100)
+        bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
+    """
+    max_rows = max(1, min(max_rows, 1000))
+    return get_gcs_reports_client_from_context().review_history(
+        bucket,
+        package_name,
+        month,
+        min_rating=min_rating,
+        max_rating=max_rating,
+        max_rows=max_rows,
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_financial_report(
+    kind: str,
+    month: str,
+    package_name: str | None = None,
+    bucket: str | None = None,
+) -> dict[str, Any]:
+    """Totals from the monthly earnings or estimated sales report (account-wide zip).
+
+    earnings: sums "Amount (Merchant Currency)" per Merchant Currency and per
+    Transaction Type (Charge, Google fee, Tax, refunds, ...). Typically
+    published by the 5th of the following month; adjustment files for the
+    same month are included. sales: sums "Charged Amount" (buyer currency)
+    per Currency of Sale and per Financial Status; low latency.
+
+    Totals are never summed across currencies, and no per-buyer data (order
+    numbers, city, postcode) is returned. Needs "View financial data" set to
+    Global for the service account.
+
+    Args:
+        kind: "earnings" or "sales"
+        month: Month as YYYY-MM
+        package_name: Only rows whose Package ID is this app; omit for the
+            whole account (then by_package breaks totals down per app)
+        bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
+    """
+    return get_gcs_reports_client_from_context().financial_report(
+        bucket, kind, month, package_name=package_name
+    )
+
+
+# =============================================================================
 # HTTP Endpoints for Streamable Transport
 # =============================================================================
 
@@ -5046,6 +5261,7 @@ async def update_credentials(request: Request) -> JSONResponse:
         _shared_state["reporting_client"] = ReportingClient(credentials_json=rotated)
         _shared_state["bigquery_client"] = BigQueryClient(credentials_json=rotated)
         _shared_state["analytics_client"] = AnalyticsDataClient(credentials_json=rotated)
+        _shared_state["gcs_reports_client"] = GcsReportsClient(credentials_json=rotated)
         _shared_state["credentials_updated"] = True
 
         logger.info("Credentials updated successfully via HTTP endpoint")

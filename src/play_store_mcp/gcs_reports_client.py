@@ -1,0 +1,495 @@
+"""Read Play bulk reports from the developer's Cloud Storage bucket (read-only).
+
+Uses the Cloud Storage JSON API through google-api-python-client's bundled
+storage v1 discovery document (``objects.list`` and ``objects.get`` with media
+download), scoped to ``devstorage.read_only``: this client cannot write,
+delete or change anything in the bucket. ``reports`` holds the layout and the
+parsing; this module only lists and downloads.
+
+Access needs, in Play Console > Users and permissions, the service account's
+"View app information" permission set to Global (bulk reports) and "View
+financial data" set to Global (earnings, sales). App-level grants do not
+reach the bucket.
+"""
+
+from __future__ import annotations
+
+import http.client
+import os
+import threading
+from datetime import UTC, date, datetime
+from typing import Any
+
+import httplib2
+import structlog
+from google.auth.exceptions import GoogleAuthError
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+
+from play_store_mcp import reports
+from play_store_mcp.client import PlayStoreClientError, _run_with_backoff, _validate_package_name
+from play_store_mcp.credentials import load_service_account_credentials
+
+logger = structlog.get_logger(__name__)
+
+STORAGE_SCOPES = ["https://www.googleapis.com/auth/devstorage.read_only"]
+BUCKET_ENV = "PLAY_STORE_GCS_BUCKET"
+
+#: Refuse to download an object larger than this.
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+#: objects.list page size ceiling (the API maximum is 1000).
+_PAGE_SIZE = 1000
+#: Pages fetched per listing. A matchGlob listing can return empty pages that
+#: still carry a token, so pages are bounded separately from results.
+_MAX_PAGES = 50
+#: Objects read for one month of one report; more means a wrong prefix.
+MAX_OBJECTS_PER_REPORT = 24
+_LIST_FIELDS = "items(name,size,updated,generation),nextPageToken"
+
+_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    http.client.HTTPException,
+    httplib2.HttpLib2Error,
+    GoogleAuthError,
+)
+
+_PERMISSION_HINT = (
+    "In Play Console > Users and permissions, give the service account 'View app "
+    "information' set to Global (and 'View financial data' set to Global for earnings "
+    "and sales). App-level grants do not reach the reports bucket; changes can take "
+    "up to 24 hours to apply."
+)
+
+_STATUS_FORBIDDEN = 403
+_STATUS_NOT_FOUND = 404
+_STATUS_UNAUTHORIZED = 401
+
+
+class GcsReportsError(PlayStoreClientError):
+    """The reports bucket could not be read; the message says what to do."""
+
+
+def _http_status(exc: HttpError) -> int:
+    try:
+        return int(getattr(exc.resp, "status", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _describe(exc: Exception, what: str) -> GcsReportsError:
+    if isinstance(exc, HttpError):
+        status = _http_status(exc)
+        if status == _STATUS_FORBIDDEN:
+            return GcsReportsError(f"Access denied while trying to {what}. {_PERMISSION_HINT}")
+        if status == _STATUS_NOT_FOUND:
+            return GcsReportsError(
+                f"Not found while trying to {what}: check the bucket name (copy it from "
+                "Play Console > Download reports > 'Copy Cloud Storage URI')."
+            )
+        if status == _STATUS_UNAUTHORIZED:
+            return GcsReportsError(f"Authentication failed while trying to {what}.")
+        return GcsReportsError(f"Failed to {what}: HTTP {status} {exc.reason}")
+    return GcsReportsError(f"Failed to {what}: {type(exc).__name__}: {exc}")
+
+
+def _month(month: str) -> str:
+    try:
+        return reports.normalize_month(month)
+    except reports.ReportError as e:
+        raise GcsReportsError(str(e)) from None
+
+
+def _family(kind: str) -> reports.ReportFamily:
+    try:
+        return reports.family(kind)
+    except reports.ReportError as e:
+        raise GcsReportsError(str(e)) from None
+
+
+def _size(item: dict[str, Any]) -> int | None:
+    try:
+        return int(item.get("size", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stats_base(
+    bucket: str, kind: str, package_name: str, ym: str, found: list[dict[str, Any]]
+) -> dict[str, Any]:
+    fam = reports.FAMILIES[kind]
+    base: dict[str, Any] = {
+        "bucket": bucket,
+        "kind": kind,
+        "package_name": package_name,
+        "month": ym,
+        "available_dimensions": sorted({i["dimension"] for i in found if i.get("dimension")}),
+        "expected": reports.expected_availability(kind, ym, today_utc()),
+    }
+    products = sorted({i["product_id"] for i in found if i.get("product_id")})
+    if products:
+        base["available_product_ids"] = products
+    if fam.discontinued:
+        base["discontinued"] = fam.discontinued
+    return base
+
+
+class GcsReportsClient:
+    """Lists and downloads Play report objects; never writes."""
+
+    def __init__(
+        self,
+        credentials_path: str | None = None,
+        credentials_json: str | dict[str, Any] | None = None,
+    ) -> None:
+        self._credentials_path = credentials_path or os.environ.get(
+            "GOOGLE_APPLICATION_CREDENTIALS"
+        )
+        self._credentials_json = credentials_json or os.environ.get("GOOGLE_PLAY_STORE_CREDENTIALS")
+        self._service: Any = None
+        self._http_lock = threading.Lock()
+        self._logger = logger.bind(component="GcsReportsClient")
+
+    # --- plumbing -------------------------------------------------------------
+
+    def _get_service(self) -> Any:
+        if self._service is not None:
+            return self._service
+        try:
+            credentials = load_service_account_credentials(
+                credentials_json=self._credentials_json,
+                credentials_path=self._credentials_path,
+                scopes=STORAGE_SCOPES,
+                api_label="Cloud Storage (Play reports)",
+            )
+            self._service = build("storage", "v1", credentials=credentials, cache_discovery=False)
+        except PlayStoreClientError:
+            raise
+        except Exception as e:
+            self._logger.exception("Failed to initialize Cloud Storage client", error=str(e))
+            raise GcsReportsError(f"Failed to initialize Cloud Storage client: {e}") from e
+        return self._service
+
+    def _run(self, request: Any, what: str) -> Any:
+        def _locked() -> Any:
+            with self._http_lock:
+                return request.execute()
+
+        try:
+            # Every call here is a GET, so 5xx is safe to retry.
+            return _run_with_backoff(_locked, retry_server_errors=True)
+        except (HttpError, *_TRANSPORT_ERRORS) as e:
+            self._logger.warning("Cloud Storage call failed", what=what, error=str(e))
+            raise _describe(e, what) from e
+
+    @staticmethod
+    def resolve_bucket(bucket: str | None) -> str:
+        """The bucket argument, else PLAY_STORE_GCS_BUCKET, validated."""
+        try:
+            return reports.normalize_bucket(bucket or os.environ.get(BUCKET_ENV))
+        except reports.ReportError as e:
+            raise GcsReportsError(str(e)) from None
+
+    # --- objects --------------------------------------------------------------
+
+    def list_objects(
+        self,
+        bucket: str,
+        *,
+        prefix: str,
+        match_glob: str | None = None,
+        max_results: int = 100,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Object metadata under ``prefix``; returns (items, truncated)."""
+        objects = self._get_service().objects()
+        items: list[dict[str, Any]] = []
+        token: str | None = None
+        seen: set[str] = set()
+        for _ in range(_MAX_PAGES):
+            kwargs: dict[str, Any] = {
+                "bucket": bucket,
+                "prefix": prefix,
+                "maxResults": min(_PAGE_SIZE, max_results - len(items)),
+                "fields": _LIST_FIELDS,
+            }
+            if match_glob:
+                kwargs["matchGlob"] = match_glob
+            if token:
+                kwargs["pageToken"] = token
+            resp = self._run(objects.list(**kwargs), f"list gs://{bucket}/{prefix}")
+            if not isinstance(resp, dict):
+                raise GcsReportsError(
+                    f"Unexpected objects.list response for gs://{bucket}/{prefix}"
+                )
+            page = [
+                {k: i.get(k) for k in ("name", "size", "updated", "generation")}
+                for i in resp.get("items") or []
+                if isinstance(i, dict) and isinstance(i.get("name"), str)
+            ]
+            items.extend(page)
+            nxt = resp.get("nextPageToken")
+            if len(items) >= max_results:
+                return items[:max_results], bool(nxt) or len(items) > max_results
+            if not isinstance(nxt, str) or not nxt or nxt in seen:
+                return items, False
+            seen.add(nxt)
+            token = nxt
+        return items, True
+
+    def download(self, bucket: str, item: dict[str, Any]) -> bytes:
+        """Bytes of one listed object (that exact generation), size-capped."""
+        name = item.get("name")
+        if not isinstance(name, str) or not reports.is_known_object(name):
+            raise GcsReportsError(
+                f"Refusing to read {str(name)[:120]!r}: not a Play report object."
+            )
+        size = _size(item)
+        if size is None or size > MAX_DOWNLOAD_BYTES:
+            raise GcsReportsError(
+                f"gs://{bucket}/{name} is {item.get('size')!r} bytes; refusing objects over "
+                f"{MAX_DOWNLOAD_BYTES} bytes (or of unknown size)."
+            )
+        kwargs: dict[str, Any] = {"bucket": bucket, "object": name}
+        if item.get("generation"):
+            kwargs["generation"] = str(item["generation"])
+        data = self._run(
+            self._get_service().objects().get_media(**kwargs), f"read gs://{bucket}/{name}"
+        )
+        if not isinstance(data, bytes):
+            raise GcsReportsError(f"Unexpected download body for gs://{bucket}/{name}")
+        if len(data) > MAX_DOWNLOAD_BYTES:
+            raise GcsReportsError(f"gs://{bucket}/{name} exceeded {MAX_DOWNLOAD_BYTES} bytes.")
+        return data
+
+    # --- reports --------------------------------------------------------------
+
+    def find_report_objects(
+        self, bucket: str, kind: str, month: str, package_name: str | None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Listed objects holding one month of one report, with parsed fields."""
+        fam = _family(kind)
+        ym = _month(month)
+        glob = None
+        if fam.per_package:
+            if not package_name:
+                raise GcsReportsError(f"{kind} is a per-app report: pass package_name.")
+            _validate_package_name(package_name)
+            prefix = fam.list_prefix(package_name)
+            if fam.has_product_id:
+                glob = f"{prefix}*_{ym}_*.csv"
+            elif fam.dimensions:
+                prefix = f"{prefix}{ym}_"
+            else:
+                prefix = f"{prefix}{ym}"
+        else:
+            prefix = f"{fam.list_prefix(None)}{ym}"
+        items, truncated = self.list_objects(
+            bucket, prefix=prefix, match_glob=glob, max_results=MAX_OBJECTS_PER_REPORT * 4
+        )
+        pattern = fam.name_pattern(package_name if fam.per_package else None)
+        found: list[dict[str, Any]] = []
+        for item in items:
+            m = pattern.fullmatch(item["name"])
+            if not m or m.group("month") != ym:
+                continue
+            groups = {k: v for k, v in m.groupdict().items() if v and k != "month"}
+            found.append({**item, **groups})
+        return found, truncated
+
+    def check_access(self, bucket: str | None) -> dict[str, Any]:
+        """Diagnose bucket configuration and permissions; never raises."""
+        try:
+            name = self.resolve_bucket(bucket)
+        except GcsReportsError as e:
+            return {"ok": False, "error": str(e)}
+        result: dict[str, Any] = {"bucket": name, "directories": {}}
+        ok = False
+        top_level = sorted({d.split("/", 1)[0] + "/" for d in reports.known_prefixes()})
+        for directory in top_level:
+            try:
+                items, _ = self.list_objects(name, prefix=directory, max_results=1)
+            except PlayStoreClientError as e:
+                result["directories"][directory] = {"error": str(e)}
+                continue
+            ok = True
+            result["directories"][directory] = {"readable": True, "has_objects": bool(items)}
+        result["ok"] = ok
+        if not ok:
+            result["hint"] = _PERMISSION_HINT
+        return result
+
+    def freshness(self, bucket: str | None, package_name: str, month: str) -> dict[str, Any]:
+        """Which reports exist for a month, when each was last updated, and the lag."""
+        name = self.resolve_bucket(bucket)
+        _validate_package_name(package_name)
+        ym = _month(month)
+        today = today_utc()
+        out: dict[str, Any] = {}
+        for kind, fam in reports.FAMILIES.items():
+            if fam.discontinued and ym > "202108":
+                continue
+            entry: dict[str, Any] = {
+                "expected": reports.expected_availability(kind, ym, today),
+            }
+            try:
+                found, truncated = self.find_report_objects(
+                    name, kind, ym, package_name if fam.per_package else None
+                )
+            except PlayStoreClientError as e:
+                entry["error"] = str(e)
+                out[kind] = entry
+                continue
+            updated = [str(i["updated"]) for i in found if i.get("updated")]
+            entry.update(
+                {
+                    "objects": len(found),
+                    "listing_truncated": truncated,
+                    "last_updated": max(updated) if updated else None,
+                    "dimensions": sorted({i["dimension"] for i in found if i.get("dimension")}),
+                }
+            )
+            if not found:
+                entry["absent"] = True
+            out[kind] = entry
+        return {"bucket": name, "package_name": package_name, "month": ym, "reports": out}
+
+    def _read_texts(
+        self, bucket: str, found: list[dict[str, Any]], *, archive: bool
+    ) -> list[tuple[str, str]]:
+        texts: list[tuple[str, str]] = []
+        for item in found[:MAX_OBJECTS_PER_REPORT]:
+            data = self.download(bucket, item)
+            try:
+                if archive:
+                    for member, raw in reports.extract_csv_from_zip(data):
+                        texts.append((f"{item['name']}!{member}", reports.decode_report_bytes(raw)))
+                else:
+                    texts.append((item["name"], reports.decode_report_bytes(data)))
+            except reports.ReportError as e:
+                raise GcsReportsError(f"gs://{bucket}/{item['name']}: {e}") from None
+        return texts
+
+    def stats_report(
+        self,
+        bucket: str | None,
+        kind: str,
+        package_name: str,
+        month: str,
+        *,
+        dimension: str | None = None,
+        product_id: str | None = None,
+        group_by: str | None = None,
+        max_rows: int = 100,
+    ) -> dict[str, Any]:
+        """Summary of one month of a per-app stats report."""
+        if kind not in reports.STATS_KINDS:
+            raise GcsReportsError(
+                f"{kind!r} is not a stats report; use one of {', '.join(reports.STATS_KINDS)}."
+            )
+        name = self.resolve_bucket(bucket)
+        ym = _month(month)
+        found, truncated = self.find_report_objects(name, kind, ym, package_name)
+        base = _stats_base(name, kind, package_name, ym, found)
+        available = base["available_dimensions"]
+        products = base.get("available_product_ids", [])
+        if not found:
+            return {**base, "absent": True, "note": "No report object exists for this month."}
+        if dimension is None:
+            if len(available) != 1:
+                return {
+                    **base,
+                    "error": "Pass dimension= (one of available_dimensions).",
+                }
+            dimension = available[0]
+        chosen = [
+            i
+            for i in found
+            if i.get("dimension") == dimension
+            and (product_id is None or i.get("product_id") == product_id)
+        ]
+        if not chosen:
+            return {**base, "error": f"No {kind} object for dimension {dimension!r}."}
+        if len(chosen) > 1 and product_id is None and products:
+            base["note"] = "Several products: pass product_id to read one; reading all."
+        texts = self._read_texts(name, chosen, archive=False)
+        try:
+            summaries = [
+                {
+                    "object": source,
+                    **reports.summarize_stats(
+                        text, source=source, group_by=group_by, max_rows=max_rows
+                    ),
+                }
+                for source, text in texts
+            ]
+        except reports.ReportError as e:
+            raise GcsReportsError(str(e)) from None
+        return {
+            **base,
+            "dimension": dimension,
+            "listing_truncated": truncated,
+            "objects": summaries,
+        }
+
+    def review_history(
+        self,
+        bucket: str | None,
+        package_name: str,
+        month: str,
+        *,
+        min_rating: int | None = None,
+        max_rating: int | None = None,
+        max_rows: int = 100,
+    ) -> dict[str, Any]:
+        """Reviews of one month from the reviews export."""
+        name = self.resolve_bucket(bucket)
+        ym = _month(month)
+        found, _ = self.find_report_objects(name, "reviews", ym, package_name)
+        base = {"bucket": name, "package_name": package_name, "month": ym}
+        if not found:
+            return {**base, "absent": True, "note": "No reviews export exists for this month."}
+        texts = self._read_texts(name, found[:1], archive=False)
+        source, text = texts[0]
+        try:
+            summary = reports.summarize_reviews(
+                text, source=source, min_rating=min_rating, max_rating=max_rating, max_rows=max_rows
+            )
+        except reports.ReportError as e:
+            raise GcsReportsError(str(e)) from None
+        return {**base, "object": source, **summary}
+
+    def financial_report(
+        self, bucket: str | None, kind: str, month: str, *, package_name: str | None = None
+    ) -> dict[str, Any]:
+        """Per-currency aggregates of the earnings or estimated sales report."""
+        if kind not in reports.FINANCIAL_KINDS:
+            raise GcsReportsError(f"{kind!r} must be one of {', '.join(reports.FINANCIAL_KINDS)}.")
+        if package_name:
+            _validate_package_name(package_name)
+        name = self.resolve_bucket(bucket)
+        ym = _month(month)
+        found, truncated = self.find_report_objects(name, kind, ym, None)
+        base: dict[str, Any] = {
+            "bucket": name,
+            "kind": kind,
+            "month": ym,
+            "package_name": package_name,
+            "expected": reports.expected_availability(kind, ym, today_utc()),
+        }
+        if not found:
+            return {**base, "absent": True, "note": "No report object exists for this month."}
+        texts = self._read_texts(name, found, archive=True)
+        try:
+            summary = reports.summarize_financial(kind, texts, package_name=package_name)
+        except reports.ReportError as e:
+            raise GcsReportsError(str(e)) from None
+        return {
+            **base,
+            "objects": [i["name"] for i in found[:MAX_OBJECTS_PER_REPORT]],
+            "objects_truncated": truncated or len(found) > MAX_OBJECTS_PER_REPORT,
+            **summary,
+        }
+
+
+def today_utc() -> date:
+    """Today's date in UTC (patched in tests)."""
+    return datetime.now(UTC).date()

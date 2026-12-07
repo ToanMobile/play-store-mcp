@@ -27,6 +27,7 @@ from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import PlayStoreClient, PlayStoreClientError
 from play_store_mcp.crashlytics_client import CrashlyticsClient
 from play_store_mcp.credentials import load_service_account_credentials
+from play_store_mcp.gcs_reports_client import GcsReportsClient
 from play_store_mcp.reporting_client import ReportingClient
 
 KEY_MARKER = "SUPERSECRETKEYMATERIAL"  # nosec B105 — test sentinel, not a credential
@@ -113,6 +114,7 @@ RESOLVERS: list[tuple[str, Any]] = [
     ("get_reporting_client_from_context", ReportingClient),
     ("get_bigquery_client_from_context", BigQueryClient),
     ("get_analytics_client_from_context", AnalyticsDataClient),
+    ("get_gcs_reports_client_from_context", GcsReportsClient),
 ]
 
 
@@ -132,7 +134,7 @@ def test_resolver_uses_per_request_credentials(
         dict.fromkeys(
             ["client", "crashlytics_client", "reporting_client", "bigquery_client"], ambient
         )
-        | {"analytics_client": ambient},
+        | {"analytics_client": ambient, "gcs_reports_client": ambient},
     )
     with patch(
         "play_store_mcp.server.get_http_headers",
@@ -158,7 +160,7 @@ def test_resolver_falls_back_to_shared_client_without_headers(
         dict.fromkeys(
             ["client", "crashlytics_client", "reporting_client", "bigquery_client"], ambient
         )
-        | {"analytics_client": ambient},
+        | {"analytics_client": ambient, "gcs_reports_client": ambient},
     )
     with patch("play_store_mcp.server.get_http_headers", return_value={}):
         assert getattr(server, resolver_name)() is ambient
@@ -181,6 +183,7 @@ async def test_credentials_rotation_replaces_every_cached_client(
         "reporting_client",
         "bigquery_client",
         "analytics_client",
+        "gcs_reports_client",
     ]
     monkeypatch.setattr(
         server, "_shared_state", dict.fromkeys(cached, stale) | {"credentials_updated": False}
@@ -203,7 +206,14 @@ async def test_credentials_rotation_replaces_every_cached_client(
 # 4. One credential loader, same accepted forms everywhere
 # --------------------------------------------------------------------------
 
-CLIENTS = [PlayStoreClient, CrashlyticsClient, ReportingClient, BigQueryClient, AnalyticsDataClient]
+CLIENTS = [
+    PlayStoreClient,
+    CrashlyticsClient,
+    ReportingClient,
+    BigQueryClient,
+    AnalyticsDataClient,
+    GcsReportsClient,
+]
 
 
 @pytest.mark.parametrize("client_cls", CLIENTS)

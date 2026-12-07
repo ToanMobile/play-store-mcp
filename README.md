@@ -384,6 +384,33 @@ user-weighted metrics; every extra dimension multiplies rows, so results stop
 at `max_rows` (default 1000) with `truncated: true`. The service account needs
 the **View app quality data** permission.
 
+### Bulk Report Tools (Cloud Storage, read-only)
+
+Installs, rating history, store-listing visitors/acquisitions, search terms,
+earnings and sales are in **no Play REST API**. Play Console writes them as
+monthly files to the developer's private bucket (`gs://pubsite_prod_rev_…`);
+these tools list and read that bucket with the `devstorage.read_only` scope.
+
+| Tool | Description |
+| --- | --- |
+| `check_reports_access` | Is the bucket set and readable? Per-directory diagnosis; run first |
+| `list_report_objects` | Files for one report kind and month (size, updated, dimension, product id) |
+| `get_report_freshness` | Which reports exist for an app and month, last update, expected lag; missing = absent, not zero |
+| `get_stats_report` | installs, ratings, crashes, store_performance (traffic_source has Search term / UTM columns), subscriptions, retained_installers, buyers_7d: columns as in the file, sum/mean/min/max/first/last per numeric column, optional `group_by` |
+| `get_review_history` | Any past month of reviews from the reviews export (the Reviews API only returns the last 7 days, text reviews only, 200 GET/hour) |
+| `get_financial_report` | Earnings (Amount (Merchant Currency) per currency and Transaction Type) or estimated sales (Charged Amount per Currency of Sale); per currency only, no buyer data |
+
+Setup: copy the bucket from Play Console > Download reports > **Copy Cloud
+Storage URI** into `PLAY_STORE_GCS_BUCKET` (or pass `bucket=`), and give the
+service account **View app information** set to *Global* (plus **View
+financial data** set to *Global* for earnings and sales); app-level grants do
+not reach the bucket. Stats are posted within 3–7 days, earnings typically by
+the 5th of the following month. Object names, dimensions and column names
+follow Google's [help page](https://support.google.com/googleplay/android-developer/answer/6135870);
+objects are found by listing, so names the page does not document are never
+guessed. Downloads are capped at 100 MB and zip archives at 256 MB
+decompressed.
+
 ## 📋 Google Cloud Setup
 
 ### 1. Create a Service Account
@@ -424,6 +451,7 @@ the **View app quality data** permission.
 | `PLAY_STORE_MCP_HTTP_TIMEOUT` | Socket read timeout, in seconds, for ordinary Play API calls | No (default: 120) |
 | `PLAY_STORE_MCP_UPLOAD_TIMEOUT` | Socket read timeout, in seconds, for artifact uploads (APK, AAB, mapping, expansion, internal app sharing). Play can take many minutes to answer a large upload; when the client gives up first the real HTTP status is lost and the failure looks like a network fault | No (default: 1200) |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (path-traversal / arbitrary-write protection). Downloads are always confined; defaults to the working directory when unset | No (defaults to cwd); **recommended** for network/hosted deployments — the server warns if unset |
+| `PLAY_STORE_GCS_BUCKET` | Play bulk-reports bucket (`gs://pubsite_prod_rev_…`, from Play Console "Copy Cloud Storage URI") for the bulk report tools | Only for the bulk report tools |
 | `CODE_MODE` | Set to `0` to opt out of the code-mode transform and use the classic tool list | No (default: on) |
 
 > **Uploading large bundles:** the MCP *client* also applies its own tool-call
@@ -482,6 +510,12 @@ Ensure the app exists in Play Console and the service account has access to it.
 ## 📄 License
 
 MIT License — see [LICENSE](LICENSE) for details.
+
+Parts of the bulk-report parsing (`src/play_store_mcp/reports.py`) are
+adapted from [abd3lraouf-studios/google-play-console-mcp](https://github.com/abd3lraouf-studios/google-play-console-mcp),
+Copyright 2026 Abdelraouf Sabri, under the Apache License 2.0 — see
+[LICENSES/abd3lraouf-studios-google-play-console-mcp-Apache-2.0.txt](LICENSES/abd3lraouf-studios-google-play-console-mcp-Apache-2.0.txt).
+The adapted code was modified.
 
 ## 🙏 Acknowledgments
 

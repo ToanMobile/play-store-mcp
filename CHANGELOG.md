@@ -16,6 +16,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > see three meta-tools (`search`/`get_schema`/`execute`) unless `CODE_MODE=0`
 > is set. See Changed below.
 
+### Added (fork) — Play bulk reports (Cloud Storage)
+- Six read-only tools over the developer's reports bucket
+  (`PLAY_STORE_GCS_BUCKET` or `bucket=`): `check_reports_access`,
+  `list_report_objects`, `get_report_freshness`, `get_stats_report`
+  (installs, ratings, crashes, store performance with search terms and UTM,
+  subscriptions, retained installers / buyers 7d), `get_review_history`
+  (any past month, unlike the 7-day Reviews API) and `get_financial_report`
+  (earnings / estimated sales totals per currency, no buyer data).
+- Uses the bundled storage v1 discovery document (`objects.list`,
+  `objects.get` media) with only the `devstorage.read_only` scope; no new
+  dependency. Only `pubsite_prod_…` buckets and the documented report
+  directories are read.
+- Paths, dimensions and columns follow Google's help page (answer 6135870);
+  objects are found by listing and parsing names, so `com.a.app` never reads
+  `com.a.app_pro`'s files and undocumented names are not guessed. A month
+  with no file is reported as absent, never as zero.
+- Limits: downloads over 100 MB refused (listed size checked first, then the
+  body), zip archives capped at 20 members / 256 MB decompressed, listings
+  bounded to 50 pages, raw rows capped at 1000.
+- Parsing adapted from abd3lraouf-studios/google-play-console-mcp
+  (Apache-2.0, notice in `LICENSES/`), modified to match the help page:
+  earnings and sales are read from zip archives, earnings are filtered on
+  `Package ID`, subscriptions files carry a product id.
+- Not yet checked against a real bucket.
+
 ### Added (fork) — Publisher API reads
 - `get_reviews` returns thumbs up/down counts, the reviewer's device metadata
   (RAM, screen, CPU/GPU) and the original text of translated reviews, and
