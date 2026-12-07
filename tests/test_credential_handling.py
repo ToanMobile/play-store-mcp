@@ -11,6 +11,7 @@ an implementation detail:
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import logging
@@ -27,7 +28,6 @@ from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import PlayStoreClient, PlayStoreClientError
 from play_store_mcp.crashlytics_client import CrashlyticsClient
 from play_store_mcp.credentials import load_service_account_credentials
-from play_store_mcp.gcs_reports_client import GcsReportsClient
 from play_store_mcp.reporting_client import ReportingClient
 
 KEY_MARKER = "SUPERSECRETKEYMATERIAL"  # nosec B105 — test sentinel, not a credential
@@ -104,6 +104,19 @@ def test_server_log_renderer_disables_show_locals() -> None:
     assert formatter.show_locals is False
 
 
+# Clients added after this suite was written are named by module path and
+# imported when a test runs, so a missing module fails that test, not the
+# whole file's collection.
+_GCS_REPORTS_CLIENT = "play_store_mcp.gcs_reports_client:GcsReportsClient"
+
+
+def _cls(spec: type | str) -> type:
+    if isinstance(spec, type):
+        return spec
+    module, _, name = spec.partition(":")
+    return getattr(importlib.import_module(module), name)
+
+
 # --------------------------------------------------------------------------
 # 2. Every resolver honours the per-request credential headers
 # --------------------------------------------------------------------------
@@ -114,13 +127,13 @@ RESOLVERS: list[tuple[str, Any]] = [
     ("get_reporting_client_from_context", ReportingClient),
     ("get_bigquery_client_from_context", BigQueryClient),
     ("get_analytics_client_from_context", AnalyticsDataClient),
-    ("get_gcs_reports_client_from_context", GcsReportsClient),
+    ("get_gcs_reports_client_from_context", _GCS_REPORTS_CLIENT),
 ]
 
 
 @pytest.mark.parametrize(("resolver_name", "expected_type"), RESOLVERS)
 def test_resolver_uses_per_request_credentials(
-    resolver_name: str, expected_type: type, monkeypatch: pytest.MonkeyPatch
+    resolver_name: str, expected_type: type | str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A resolver that ignored the header would hand back the server's own client.
 
@@ -143,7 +156,7 @@ def test_resolver_uses_per_request_credentials(
         client = getattr(server, resolver_name)()
 
     assert client is not ambient
-    assert isinstance(client, expected_type)
+    assert isinstance(client, _cls(expected_type))
     assert client._credentials_json == CREDENTIALS
 
 
@@ -212,13 +225,13 @@ CLIENTS = [
     ReportingClient,
     BigQueryClient,
     AnalyticsDataClient,
-    GcsReportsClient,
+    _GCS_REPORTS_CLIENT,
 ]
 
 
 @pytest.mark.parametrize("client_cls", CLIENTS)
 def test_every_client_accepts_a_path_in_the_shared_env_var(
-    client_cls: type, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    client_cls: type | str, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """--credentials documents "path or JSON content"; every client must honour both."""
     key_file = tmp_path / "key.json"
@@ -230,7 +243,7 @@ def test_every_client_accepts_a_path_in_the_shared_env_var(
         "play_store_mcp.credentials.service_account.Credentials.from_service_account_info"
     ) as from_file:
         from_file.return_value = MagicMock()
-        client_cls()._get_service()
+        _cls(client_cls)()._get_service()
 
     # Every branch now funnels through from_service_account_info (single
     # token_uri choke point), so the path is read and its parsed content is
@@ -240,7 +253,7 @@ def test_every_client_accepts_a_path_in_the_shared_env_var(
 
 @pytest.mark.parametrize("client_cls", CLIENTS)
 def test_every_client_accepts_inline_json_in_the_shared_env_var(
-    client_cls: type, monkeypatch: pytest.MonkeyPatch
+    client_cls: type | str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GOOGLE_PLAY_STORE_CREDENTIALS", json.dumps(CREDENTIALS))
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
@@ -249,7 +262,7 @@ def test_every_client_accepts_inline_json_in_the_shared_env_var(
         "play_store_mcp.credentials.service_account.Credentials.from_service_account_info"
     ) as from_info:
         from_info.return_value = MagicMock()
-        client_cls()._get_service()
+        _cls(client_cls)()._get_service()
 
     assert from_info.call_args.args[0] == CREDENTIALS
 

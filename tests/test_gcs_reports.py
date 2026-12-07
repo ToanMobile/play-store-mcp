@@ -6,6 +6,7 @@ Console Help page "Download and export monthly reports" (answer 6135870).
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import zipfile
@@ -19,9 +20,25 @@ import pytest
 from fastmcp import Client
 from googleapiclient.errors import HttpError
 
-import play_store_mcp.gcs_reports_client as gcs
-import play_store_mcp.reports as reports
 import play_store_mcp.server as server
+
+GCS = "play_store_mcp.gcs_reports_client"
+REPORTS = "play_store_mcp.reports"
+
+
+class _Module:
+    """Imports a module on first attribute access, so a missing module fails
+    each test that uses it instead of the file's collection."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(importlib.import_module(self._name), attr)
+
+
+gcs: Any = _Module(GCS)
+reports: Any = _Module(REPORTS)
 
 PKG = "com.example.app"
 BUCKET = "pubsite_prod_rev_01234567890987654321"
@@ -192,8 +209,12 @@ def _client(objects: dict[str, bytes], **kw: Any) -> tuple[gcs.GcsReportsClient,
 
 @pytest.fixture(autouse=True)
 def _no_bucket_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(gcs.BUCKET_ENV, raising=False)
-    monkeypatch.setattr(gcs, "today_utc", lambda: date(2026, 12, 7))
+    monkeypatch.delenv("PLAY_STORE_GCS_BUCKET", raising=False)
+    try:
+        module = importlib.import_module(GCS)
+    except ImportError:
+        return  # each test then fails on its own use of the module
+    monkeypatch.setattr(module, "today_utc", lambda: date(2026, 12, 7))
 
 
 # ---------------------------------------------------------------------------
@@ -303,10 +324,10 @@ def test_zip_limits(monkeypatch: pytest.MonkeyPatch):
         reports.extract_csv_from_zip(b"not a zip")
     with pytest.raises(reports.ReportError, match=r"no \.csv"):
         reports.extract_csv_from_zip(_zip({"a.txt": b"x"}))
-    monkeypatch.setattr(reports, "MAX_ZIP_MEMBERS", 2)
+    monkeypatch.setattr(f"{REPORTS}.MAX_ZIP_MEMBERS", 2)
     with pytest.raises(reports.ReportError, match="members"):
         reports.extract_csv_from_zip(_zip({f"{i}.csv": b"x" for i in range(3)}))
-    monkeypatch.setattr(reports, "MAX_DECOMPRESSED_BYTES", 1000)
+    monkeypatch.setattr(f"{REPORTS}.MAX_DECOMPRESSED_BYTES", 1000)
     with pytest.raises(reports.ReportError, match="expands past"):
         reports.extract_csv_from_zip(_zip({"big.csv": b"0" * 5000}))
     # The budget is shared across members.
@@ -414,8 +435,8 @@ def test_reviews_summary():
 def test_client_uses_storage_v1_with_read_only_scope_only():
     client = gcs.GcsReportsClient(credentials_json={"type": "service_account"})
     with (
-        patch.object(gcs, "load_service_account_credentials", return_value="creds") as load,
-        patch.object(gcs, "build", return_value="svc") as build,
+        patch(f"{GCS}.load_service_account_credentials", return_value="creds") as load,
+        patch(f"{GCS}.build", return_value="svc") as build,
     ):
         assert client._get_service() == "svc"
     assert load.call_args.kwargs["scopes"] == [
@@ -498,7 +519,7 @@ def test_download_checks_size_prefix_and_body(monkeypatch: pytest.MonkeyPatch):
     client, fake = _client({name: b"abc"})
     assert client.download(BUCKET, {"name": name, "size": "3", "generation": "17"}) == b"abc"
     assert fake.media_calls[-1] == {"bucket": BUCKET, "object": name, "generation": "17"}
-    monkeypatch.setattr(gcs, "MAX_DOWNLOAD_BYTES", 2)
+    monkeypatch.setattr(f"{GCS}.MAX_DOWNLOAD_BYTES", 2)
     for size in ("3", None, "lots"):
         with pytest.raises(gcs.GcsReportsError, match="refusing"):
             client.download(BUCKET, {"name": name, "size": size})
