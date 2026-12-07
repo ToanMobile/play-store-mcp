@@ -618,18 +618,31 @@ def convert_region_prices(
     )
 
 
+# Money.units is int64, and no store price comes near 10^12 of any currency;
+# the bound is checked on the exponent before any arithmetic, so a value like
+# "1e999999999" is rejected without building a billion-digit integer.
+_MAX_PRICE_DIGITS = 12
+_NANO = Decimal("1e-9")
+
+
 def _price_to_money(price: str) -> tuple[int, int]:
     """Split a non-negative decimal price string into Money units and nanos."""
+    text = str(price).strip()
+    if len(text) > 64:
+        raise PlayStoreClientError(f"Invalid price {price!r}; too long")
     try:
-        value = Decimal(str(price).strip())
+        value = Decimal(text)
     except InvalidOperation as e:
         raise PlayStoreClientError(f"Invalid price {price!r}; expected e.g. 4.99") from e
     if not value.is_finite() or value < 0:
         raise PlayStoreClientError(f"Invalid price {price!r}; must be a non-negative number")
-    if value.as_tuple().exponent < -9:  # type: ignore[operator]
+    if value and value.adjusted() >= _MAX_PRICE_DIGITS:
+        raise PlayStoreClientError(f"Invalid price {price!r}; must be below 10^{_MAX_PRICE_DIGITS}")
+    # Compare values, not the written exponent: "4.9900000000" is 4.99.
+    if value != value.quantize(_NANO):
         raise PlayStoreClientError(f"Invalid price {price!r}; at most 9 decimal places")
     units = int(value)
-    nanos = int((value - units) * 1_000_000_000)
+    nanos = int((value - units) / _NANO)
     return units, nanos
 
 
@@ -1572,7 +1585,8 @@ def _summarize_regional_prices(base_plan: dict[str, Any]) -> dict[str, Any]:
     if "regionalConfigs" not in base_plan:
         return base_plan
     summary = {key: value for key, value in base_plan.items() if key != "regionalConfigs"}
-    summary["regionalConfigCount"] = len(base_plan["regionalConfigs"])
+    configs = base_plan["regionalConfigs"]
+    summary["regionalConfigCount"] = len(configs) if isinstance(configs, list) else 0
     return summary
 
 

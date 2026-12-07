@@ -6,9 +6,12 @@ list_track_releases tests are adapted from lusky3/play-store-mcp (MIT).
 
 from __future__ import annotations
 
+import json
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastmcp import Client
 from googleapiclient.errors import HttpError
 
 import play_store_mcp.server as server
@@ -279,16 +282,48 @@ def test_country_availability_deletes_edit_on_error():
 
 @pytest.mark.parametrize(
     ("price", "units", "nanos"),
-    [("4.99", 4, 990_000_000), ("0", 0, 0), ("12", 12, 0), ("0.000000001", 0, 1)],
+    [
+        ("4.99", 4, 990_000_000),
+        ("0", 0, 0),
+        ("12", 12, 0),
+        ("0.000000001", 0, 1),
+        # Trailing zeros are the same value, not extra precision.
+        ("4.9900000000", 4, 990_000_000),
+        ("0.10000000000", 0, 100_000_000),
+        ("1e2", 100, 0),
+        ("999999999999.999999999", 999_999_999_999, 999_999_999),
+    ],
 )
 def test_price_to_money(price, units, nanos):
     assert server._price_to_money(price) == (units, nanos)
 
 
-@pytest.mark.parametrize("price", ["", "abc", "-1", "NaN", "Infinity", "1.0000000001"])
+@pytest.mark.parametrize(
+    "price",
+    [
+        "",
+        "abc",
+        "-1",
+        "NaN",
+        "Infinity",
+        "1.0000000001",
+        "1e12",
+        "1e-999999999",
+        "1" * 65,
+    ],
+)
 def test_price_to_money_rejects_bad_values(price):
     with pytest.raises(PlayStoreClientError, match="Invalid price"):
         server._price_to_money(price)
+
+
+def test_huge_exponent_price_is_rejected_instantly():
+    # "1e999999999" passes the finite/non-negative checks; converting it to
+    # an int would build a billion-digit number and hang the server.
+    started = time.monotonic()
+    with pytest.raises(PlayStoreClientError, match="below 10"):
+        server._price_to_money("1e999999999")
+    assert time.monotonic() - started < 1
 
 
 def test_convert_region_prices_tool_builds_money_body():
@@ -324,33 +359,46 @@ def test_convert_region_prices_rejects_bad_currency(currency):
 # ---------------------------------------------------------------------------
 
 
-def _sub_client() -> MagicMock:
-    sub = MagicMock()
-    sub.model_dump.return_value = {
-        "product_id": "pro",
-        "base_plans": [
-            {"basePlanId": "m", "regionalConfigs": [{"regionCode": "US"}, {"regionCode": "VN"}]},
-            {"basePlanId": "y"},
-        ],
+def _subscriptions_service() -> MagicMock:
+    service = MagicMock()
+    service.monetization.return_value.subscriptions.return_value.list.return_value.execute.return_value = {
+        "subscriptions": [
+            {
+                "productId": "pro",
+                "basePlans": [
+                    {
+                        "basePlanId": "m",
+                        "regionalConfigs": [{"regionCode": "US"}, {"regionCode": "VN"}],
+                    },
+                    {"basePlanId": "y"},
+                    {"basePlanId": "draft", "regionalConfigs": None},
+                ],
+            }
+        ]
     }
-    client = MagicMock()
-    client.list_subscriptions.return_value = [sub]
-    return client
+    return service
 
 
 def test_list_subscriptions_summarizes_regional_prices_by_default():
-    with patch.object(server, "get_client_from_context", return_value=_sub_client()):
+    # The real PlayStoreClient parses a mocked API response, so the key the
+    # summarizer matches is the one the client actually produces.
+    client = _client(_subscriptions_service())
+    with patch.object(server, "get_client_from_context", return_value=client):
         [sub] = server.list_subscriptions(PKG)
+    assert sub["product_id"] == "pro"
     assert sub["base_plans"] == [
         {"basePlanId": "m", "regionalConfigCount": 2},
         {"basePlanId": "y"},
+        {"basePlanId": "draft", "regionalConfigCount": 0},
     ]
 
 
 def test_list_subscriptions_can_include_regional_prices():
-    with patch.object(server, "get_client_from_context", return_value=_sub_client()):
+    client = _client(_subscriptions_service())
+    with patch.object(server, "get_client_from_context", return_value=client):
         [sub] = server.list_subscriptions(PKG, include_regional_prices=True)
     assert sub["base_plans"][0]["regionalConfigs"] == [{"regionCode": "US"}, {"regionCode": "VN"}]
+    assert sub["base_plans"][2]["regionalConfigs"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +422,47 @@ def test_new_publisher_tools_run_in_read_only_mode(monkeypatch):
     client.get_country_availability.assert_called_once()
     client.convert_region_prices.assert_called_once()
     client.get_reviews.assert_called_once()
+
+
+async def test_new_publisher_tools_run_through_mcp_in_read_only_mode(monkeypatch):
+    # Through the MCP protocol with READ_ONLY on: the new read tools answer
+    # (convert_region_prices is a POST and get_country_availability opens and
+    # deletes an edit, yet both are reads), while a write tool is refused.
+    monkeypatch.setattr(server, "READ_ONLY", True)
+    client = MagicMock()
+    client.list_track_releases.return_value = []
+    client.get_country_availability.return_value = {"countries": []}
+    client.convert_region_prices.return_value = {"convertedRegionPrices": {}}
+    client.get_reviews.return_value = []
+    client.list_subscriptions.return_value = []
+    calls = {
+        "list_track_releases": {"package_name": PKG, "track": "production"},
+        "get_country_availability": {"package_name": PKG},
+        "convert_region_prices": {"package_name": PKG, "price": "1", "currency_code": "USD"},
+        "get_reviews": {"package_name": PKG, "min_stars": 1, "unreplied_only": True},
+        "list_subscriptions": {"package_name": PKG},
+    }
+    with patch.object(server, "get_client_from_context", return_value=client):
+        async with Client(server.mcp) as mcp_client:
+            for name, args in calls.items():
+                result = await mcp_client.call_tool(name, args, raise_on_error=False)
+                assert not result.is_error, (name, result.content)
+                assert "read-only" not in json.dumps(result.structured_content), name
+            blocked = await mcp_client.call_tool(
+                "reply_to_review",
+                {"package_name": PKG, "review_id": "r", "reply_text": "t"},
+                raise_on_error=False,
+            )
+    assert "read-only mode" in json.dumps(blocked.structured_content)
+    for method in (
+        "list_track_releases",
+        "get_country_availability",
+        "convert_region_prices",
+        "get_reviews",
+        "list_subscriptions",
+    ):
+        getattr(client, method).assert_called_once()
+    client.reply_to_review.assert_not_called()
 
 
 async def test_new_publisher_tools_are_annotated_read_only():

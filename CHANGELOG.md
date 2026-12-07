@@ -29,7 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `get_country_availability`: countries a track is available in (temporary
   edit, always deleted).
 - `convert_region_prices`: Play's local price in every region for one
-  price; a calculation, nothing is changed.
+  price; a calculation, nothing is changed. The price must be a
+  non-negative decimal below 10^12 with at most 9 decimal places (checked
+  before any arithmetic, so a huge exponent cannot stall the server).
 - `list_subscriptions` omits the ~170 per-region prices of each base plan by
   default (reports `regionalConfigCount`); `include_regional_prices=True`
   restores them (ported from upstream #190, MIT).
