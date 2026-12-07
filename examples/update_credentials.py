@@ -59,7 +59,7 @@ def update_credentials_from_json(
         headers=_auth_headers(token),
         timeout=10,
     )
-    
+
     if response.status_code == 200:
         print("✓ Credentials updated successfully")
         print(f"  Response: {response.json()}")
@@ -76,23 +76,25 @@ def main():
         print("  python example_update_credentials.py <server_url> <credentials_file>")
         print()
         print("Example:")
-        print("  python example_update_credentials.py http://localhost:8000 /path/to/credentials.json")
+        print(
+            "  python example_update_credentials.py http://localhost:8000 /path/to/credentials.json"
+        )
         sys.exit(1)
-    
+
     server_url = sys.argv[1]
     credentials_file = sys.argv[2]
-    
+
     print(f"Updating credentials on server: {server_url}")
     print(f"Using credentials file: {credentials_file}")
     print()
-    
+
     # Option 1: Load the file locally and send its contents
     # update_credentials_from_file(server_url, credentials_file)
-    
+
     # Option 2: Send credentials JSON directly (more secure for remote servers)
     with Path(credentials_file).open() as f:
         credentials = json.load(f)
-    
+
     update_credentials_from_json(server_url, credentials)
 
 

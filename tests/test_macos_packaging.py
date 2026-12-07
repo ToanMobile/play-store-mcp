@@ -29,7 +29,6 @@ BUILD = PACKAGING / "build.sh"
 SMOKE = PACKAGING / "smoke.py"
 
 
-
 def _run(script: Path, *args: str, cwd: Path, env: dict[str, str] | None = None):
     return subprocess.run(
         ["bash", str(script), *args],

@@ -166,7 +166,9 @@ def test_wait_for_server_survives_slow_start(tmp_path):
     result = _wait_for_server("127.0.0.1", port, _Alive(), str(log), timeout=8.0)
     waited = time.monotonic() - started
     assert result is None  # returned normally once the port opened: no TimeoutError / RuntimeError
-    assert waited >= 1.0  # it really waited for the late listener (opens after 1.5 s), not a first-try success
+    assert (
+        waited >= 1.0
+    )  # it really waited for the late listener (opens after 1.5 s), not a first-try success
     assert waited < 8.0  # and ended when the port opened, not at the full bound
 
 
