@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `PLAY_STORE_MCP_ALLOW_WRITES=1` or `--allow-writes`. `PLAY_STORE_MCP_READ_ONLY`
 > and `--read-only` still win, and a value such as `enabled` now counts as on.
 
+### Added (fork) — Claude Desktop bundle
+- `packaging/mcpb/build.py` packs the macOS binary into a `.mcpb` bundle that asks
+  for the key file and leaves writes off. The binary is checked against its
+  checksum and smoke-tested again after packing.
+- The getting started guide covers both APIs, the permissions for reading only,
+  the reports bucket and `doctor`.
+
 ### Added (fork) — write tools
 - `update_app_details`, `delete_listing`, `delete_all_listings`, `create_track`,
   `update_release_notes`, `set_expansion_file_reference`,

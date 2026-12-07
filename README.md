@@ -77,6 +77,20 @@ removes the quarantine flag a browser download adds, otherwise Gatekeeper
 blocks it (or right-click → Open once). Startup is about 2 s (it unpacks
 itself on each launch), roughly 1 s more than a venv install.
 
+#### Claude Desktop bundle (macOS)
+
+```bash
+packaging/macos/build.sh
+.venv/bin/python packaging/mcpb/build.py dist/play-store-mcp-macos-arm64
+# -> dist/play-store-mcp-<version>-macos-arm64.mcpb
+```
+
+Open the `.mcpb` file with Claude Desktop. It asks for the service account key file and,
+optionally, a default app and the reports bucket. "Allow changes" and "Read public
+store pages" are off until you turn them on. The bundle contains the binary above, so it
+runs only on Macs of the same architecture and is not notarized either: macOS may refuse
+to start it on a Mac that did not build it.
+
 #### Using uvx (Recommended)
 
 ```bash

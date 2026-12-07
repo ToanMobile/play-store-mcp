@@ -4,7 +4,8 @@
 
 1. **Google Cloud Project** with the Google Play Developer API enabled
 2. **Service Account** with access to your Play Console
-3. **Python 3.11+**, `uvx`, or **Docker** installed
+3. **Python 3.11+**, `uvx`, or **Docker** installed (not needed for the macOS binary or the
+   Claude Desktop bundle, see the README)
 
 ## Installation
 
@@ -46,10 +47,11 @@
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/)
 2. Create or select a project
-3. Enable the **Google Play Developer API**
+3. Enable the **Google Play Android Developer API** and the **Google Play Developer Reporting
+   API** (the second one is for Android vitals)
 4. Navigate to **IAM & Admin** → **Service Accounts**
 5. Create a new service account
-6. Download the JSON key file
+6. Download the JSON key file. Keep it outside your repositories and never commit it
 
 ### 2. Grant Play Console Access
 
@@ -64,7 +66,12 @@
 | Release apps to testing tracks | Internal, alpha, beta deployments |
 | Release apps to production | Production releases |
 | Reply to reviews | Review management |
-| View app information and download bulk reports | App details |
+| View app information and download bulk reports | App details, installs and store traffic reports |
+| View app quality data | Android vitals |
+| View financial data | Orders, earnings and sales reports |
+
+To only read, grant just the "View" permissions you need. Bulk reports need them for the whole
+account (*Global*), not for a single app.
 
 ### 3. Set Credentials
 
@@ -74,7 +81,25 @@ export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
 
 Add this to your shell profile (`.bashrc`, `.zshrc`, etc.) to persist it.
 
+### 4. Find the Reports Bucket (optional)
+
+Installs, store traffic and earnings are in no API, only in monthly files. In Play Console,
+open **Download reports**, choose **Copy Cloud Storage URI** and set it:
+
+```bash
+export PLAY_STORE_GCS_BUCKET=pubsite_prod_rev_...
+```
+
 ## Verify Setup
+
+```bash
+play-store-mcp doctor --package com.your.actual.app
+```
+
+It checks the key, each API and the bucket with read requests only, and says what to fix.
+New permissions can take a while to become active.
+
+The server is read-only until you [allow writes](configuration.md#read-only-mode).
 
 Once configured with an MCP client, try a simple tool call:
 
