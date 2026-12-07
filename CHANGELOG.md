@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > see three meta-tools (`search`/`get_schema`/`execute`) unless `CODE_MODE=0`
 > is set. See Changed below.
 
+### Added (fork) — macOS binary
+- `packaging/macos/build.sh` builds a single-file macOS binary with
+  PyInstaller (`build` extra) and smoke-tests it over stdio without
+  credentials; `packaging/macos/install.sh` installs it to `~/.local/bin`,
+  clears the download quarantine flag and prints an `.mcp.json` entry.
+  Measured on arm64: 56 MB, ~2 s to a ready MCP server, code-mode works.
+
 ### Added (fork) — Android Vitals
 - Every metric set of the Play Developer Reporting API v1beta1 is now
   reachable: `query_vitals` (any metric set, chosen metrics/dimensions,

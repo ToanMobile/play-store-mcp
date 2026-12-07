@@ -48,6 +48,23 @@ An MCP (Model Context Protocol) server that connects to the Google Play Develope
 
 ### Installation
 
+#### macOS single-file binary (no Python needed)
+
+Build once on a Mac (needs [uv](https://docs.astral.sh/uv/)); the result runs
+on Macs of the same architecture without Python or uv:
+
+```bash
+packaging/macos/build.sh            # -> dist/play-store-mcp-macos-arm64 (or -x86_64)
+packaging/macos/install.sh dist/play-store-mcp-macos-arm64   # -> ~/.local/bin/play-store-mcp
+```
+
+The build smoke-tests the binary over stdio (tool list, a tool call, code-mode)
+without credentials. The binary is about 56 MB, ad-hoc signed and **not
+notarized**: `install.sh` removes the quarantine flag a browser download adds,
+otherwise Gatekeeper blocks it (or right-click → Open once). Startup is about
+2 s (it unpacks itself on each launch), roughly 1 s more than a venv install.
+`install.sh` prints the `.mcp.json` entry to use.
+
 #### Using uvx (Recommended)
 
 ```bash
