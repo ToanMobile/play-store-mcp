@@ -578,7 +578,7 @@ def get_public_listing(
     the countries checked, so do not add up counts of several countries. Dates
     are in UTC and can differ by a day from the page. installs is the
     bracket Google displays; approximate_installs is an undocumented number
-    in the page data. contains_ads is false when the page does not mention ads.
+    in the page data. contains_ads is null when the page does not mention ads.
 
     Args:
         package_name: App package name

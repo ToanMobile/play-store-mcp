@@ -15,18 +15,23 @@ the expected data is an error: an empty result never stands for a broken parser.
 
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import os
 import re
+import ssl
 import threading
 import time
+import unicodedata
+import urllib.error
+import urllib.request
+import zlib
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.robotparser import RobotFileParser
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-import httplib2
+import httplib2.certs
 
 from play_store_mcp.client import _NETWORK_ERRORS, _PACKAGE_NAME_PATTERN
 from play_store_mcp.errors import PlayStoreClientError
@@ -38,7 +43,10 @@ if TYPE_CHECKING:
 PUBLIC_STORE_ENV = "PLAY_STORE_MCP_PUBLIC_STORE"
 BASE_URL = "https://play.google.com"
 USER_AGENT = "play-store-mcp"
-TIMEOUT_SECONDS = 30
+TIMEOUT_SECONDS = 30  # for one socket operation
+MAX_FETCH_SECONDS = 60  # for one whole answer
+MAX_WAIT_SECONDS = 60  # for other store requests to finish
+MAX_PAGE_BYTES = 20_000_000
 SECONDS_BETWEEN_REQUESTS = 1.0
 ROBOTS_MAX_AGE_SECONDS = 24 * 3600
 
@@ -77,10 +85,86 @@ def enabled() -> bool:
 # =============================================================================
 
 
-def _new_http() -> httplib2.Http:
-    http = httplib2.Http(timeout=TIMEOUT_SECONDS)
-    http.follow_redirects = False
-    return http
+# A cut or corrupt compressed body raises EOFError or zlib.error.
+_FETCH_ERRORS: tuple[type[Exception], ...] = (*_NETWORK_ERRORS, EOFError, zlib.error)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any) -> None:
+        return None
+
+
+def _fetch(url: str) -> tuple[int, str]:
+    """Status and text of one GET, sent exactly once.
+
+    Not httplib2: it sends a request again by itself when the server closes the
+    connection, which is what a server that limits requests does.
+    """
+    context = ssl.create_default_context(cafile=httplib2.certs.where())
+    opener = urllib.request.build_opener(
+        _NoRedirect(), urllib.request.HTTPSHandler(context=context)
+    )
+    opener.addheaders = [("User-Agent", USER_AGENT), ("Accept-Encoding", "gzip")]
+    deadline = time.monotonic() + MAX_FETCH_SECONDS
+    try:
+        response = opener.open(url, timeout=TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code, ""
+    with response:
+        body = bytearray()
+        while chunk := response.read1(65536):
+            body += chunk
+            if len(body) > MAX_PAGE_BYTES or time.monotonic() > deadline:
+                raise TimeoutError("the answer is too long or too slow")
+        data = bytes(body)
+        if response.headers.get("Content-Encoding", "").lower() == "gzip":
+            data = gzip.decompress(data)
+        return response.status, data.decode("utf-8", errors="replace")
+
+
+class Robots:
+    """The rules of a robots.txt file for this server, matched as RFC 9309 says.
+
+    ``urllib.robotparser`` is not used: depending on the Python version it takes
+    the first matching rule instead of the longest and ignores wildcards.
+    """
+
+    def __init__(self, text: str) -> None:
+        groups: dict[str, list[tuple[str, bool]]] = {}
+        agents: list[str] = []
+        in_rules = True
+        for line in text.splitlines():
+            key, _, value = line.split("#", 1)[0].partition(":")
+            key, value = key.strip().lower(), value.strip()
+            if key == "user-agent":
+                if in_rules:
+                    agents, in_rules = [], False
+                agents.append(value.split("/", 1)[0].strip().lower())
+                groups.setdefault(agents[-1], [])
+            elif key in ("allow", "disallow"):
+                in_rules = True
+                for agent in agents if value else ():
+                    groups[agent].append((value, key == "allow"))
+        self.readable = bool(groups)
+        self._rules = groups.get(USER_AGENT, groups.get("*", []))
+
+    @staticmethod
+    def _matches(pattern: str, target: str) -> bool:
+        anchored = pattern.endswith("$")
+        parts = unquote(pattern.removesuffix("$")).split("*")
+        regex = ".*".join(map(re.escape, parts)) + (r"\Z" if anchored else "")
+        return re.match(regex, target, re.DOTALL) is not None
+
+    def allow(self, url: str) -> bool:
+        """The longest matching rule decides; an allow rule wins a tie."""
+        target = unquote(url.removeprefix(BASE_URL))
+        matching = [
+            (len(pattern), allowed)
+            for pattern, allowed in self._rules
+            if self._matches(pattern, target)
+        ]
+        return max(matching)[1] if matching else True
 
 
 class Gate:
@@ -89,7 +173,7 @@ class Gate:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._last_request: float | None = None
-        self._robots: RobotFileParser | None = None
+        self._robots: Robots | None = None
         self._robots_read_at = 0.0
 
     def _get(self, url: str) -> tuple[int, str]:
@@ -98,16 +182,12 @@ class Gate:
             if wait > 0:
                 _sleep(wait)
         self._last_request = _monotonic()
-        http = _new_http()
         try:
-            response, body = http.request(url, "GET", headers={"User-Agent": USER_AGENT})
-        except _NETWORK_ERRORS as e:
+            return _fetch(url)
+        except _FETCH_ERRORS as e:
             raise PublicStoreError(
                 f"play.google.com could not be reached ({type(e).__name__})."
             ) from e
-        finally:
-            http.close()
-        return int(response.status), body.decode("utf-8", errors="replace")
 
     def _check_robots(self, url: str) -> None:
         age = _monotonic() - self._robots_read_at
@@ -117,15 +197,14 @@ class Gate:
                 status, text = self._get(f"{BASE_URL}/robots.txt")
             except PublicStoreError as e:
                 raise PublicStoreError(f"robots.txt could not be read: {e}") from e
-            if status != 200:
+            robots = Robots(text)
+            if status != 200 or not robots.readable:
                 raise PublicStoreError(
                     f"robots.txt could not be read (HTTP {status}), so no page was requested. "
                     "Try again later."
                 )
-            robots = RobotFileParser()
-            robots.parse(text.splitlines())
             self._robots, self._robots_read_at = robots, _monotonic()
-        if not self._robots.can_fetch(USER_AGENT, url):
+        if not self._robots.allow(url):
             raise PublicStoreError(
                 "Google's robots.txt no longer allows this page to be read automatically, so it "
                 "was not requested."
@@ -134,9 +213,16 @@ class Gate:
     def page(self, path: str, query: dict[str, str]) -> str:
         """The HTML of one store page."""
         url = f"{BASE_URL}{path}?{urlencode(query)}"
-        with self._lock:
+        if not self._lock.acquire(timeout=MAX_WAIT_SECONDS):
+            raise PublicStoreError(
+                "The server is busy with other store pages, which are read one at a time. "
+                "Nothing was requested; try again later."
+            )
+        try:
             self._check_robots(url)
             status, text = self._get(url)
+        finally:
+            self._lock.release()
         if status == 200:
             return text
         if status == 404:
@@ -293,11 +379,24 @@ def _reviews(blocks: list[Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _valid_developer_id(value: str) -> bool:
+    """Any name without control or hidden characters. Joiners are part of some scripts."""
+    return 0 < len(value) <= _MAX_DEVELOPER_LENGTH and not (
+        value.isspace()
+        or any(
+            unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            and char not in "\u200c\u200d"
+            for char in value
+        )
+    )
+
+
 def _developer_id(link: Any) -> str | None:
-    """The id in a developer link, which is a number or the developer's name."""
+    """The id in a developer link (a number or the developer's name), unchanged."""
     if not isinstance(link, str):
         return None
-    return _text(next(iter(parse_qs(urlsplit(link).query).get("id", [])), None))
+    value = next(iter(parse_qs(urlsplit(link).query).get("id", [])), "")
+    return value if _valid_developer_id(value) else None
 
 
 def _histogram(rows: Any) -> dict[str, int] | None:
@@ -347,7 +446,7 @@ def listing(
         "approximate_installs": _int(_at(details, 13, 2)),
         **_price(_at(details, 57, 0, 0, 0, 0, 1, 0)),
         "in_app_purchases": _text(_at(details, 19, 0)),
-        "contains_ads": bool(_at(details, 48)),
+        "contains_ads": True if _at(details, 48) else None,
         "version": _text(_at(details, 140, 0, 0, 0)),
         "released": _date(_at(details, 10, 1, 0)),
         "updated": _date(_at(details, 145, 0, 1, 0)),
@@ -356,10 +455,10 @@ def listing(
     }
     if include_reviews:
         result["reviews"] = _reviews(blocks)
-        if not result["reviews"] and rating_count:
+        if not result["reviews"] and rating_count != 0:
             result["warning"] = (
-                f"The app has {rating_count} ratings but no review was found on the page. There "
-                "may be none in this language and country, or the page layout changed."
+                "No review was found on the page. There may be none in this language and country, "
+                "or the page layout changed."
             )
     return result
 
@@ -373,20 +472,19 @@ def _group_page(path: str, query: dict[str, str]) -> list[dict[str, Any]]:
 
 def developer_apps(developer_id: str, country: str = "us", language: str = "en") -> dict[str, Any]:
     """The apps shown on a developer's page."""
-    developer = developer_id.strip()
-    if not developer or len(developer) > _MAX_DEVELOPER_LENGTH or not developer.isprintable():
+    if not _valid_developer_id(developer_id):
         raise PublicStoreError(
             "developer_id must be the developer_id of a public listing: a number or the "
             f"developer's name, at most {_MAX_DEVELOPER_LENGTH} characters."
         )
     locale = _locale(country, language)
-    numeric = developer.isascii() and developer.isdigit()
+    numeric = developer_id.isascii() and developer_id.isdigit()
     path = "/store/apps/dev" if numeric else "/store/apps/developer"
     return {
-        "developer_id": developer,
+        "developer_id": developer_id,
         "country": locale["gl"],
         "language": language,
-        "groups": _group_page(path, {"id": developer, **locale}),
+        "groups": _group_page(path, {"id": developer_id, **locale}),
         "untrusted_content_note": UNTRUSTED_STORE_NOTE,
     }
 
