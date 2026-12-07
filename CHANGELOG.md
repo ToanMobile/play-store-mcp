@@ -46,7 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pagination is bounded (no-progress and repeated-token guards, a page
   budget), transport errors become clear tool errors, and a failure after
   the first page returns the rows already fetched with `truncated: true` and
-  a `warning`. The legacy `get_*_rate` tools now report `truncated` too.
+  a `warning`. The legacy `get_*_rate` tools and `get_vitals_summary` now
+  report `truncated` (and `warning`) too, and are capped at 1,000 rows like
+  `query_vitals`. Malformed response pages, repeated metrics or dimensions,
+  and a `version_code` that conflicts with `filters.versionCode` are handled
+  before they reach the API or the result.
 
 ### Security (fork)
 - HTTP transports (`sse`/`streamable-http`) support bearer-token auth via

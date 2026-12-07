@@ -289,6 +289,20 @@ def test_conflicting_version_code_is_rejected_before_any_api_call():
     assert resource.query.call_args.kwargs["body"]["filter"] == 'versionCode = "100"'
 
 
+def test_duplicate_metrics_are_sent_once():
+    service, resource = _mock_service()
+    _client(service).query_metric_set(
+        PKG, "crashrate", metrics=["crashRate", "crashRate", "distinctUsers"]
+    )
+    assert resource.query.call_args.kwargs["body"]["metrics"] == ["crashRate", "distinctUsers"]
+
+
+def test_legacy_queries_cap_rows_like_query_vitals():
+    service, resource = _mock_service()
+    _client(service).query_crash_rate(PKG, days=365)
+    assert resource.query.call_args.kwargs["body"]["pageSize"] == rc.DEFAULT_MAX_ROWS
+
+
 def test_duplicate_dimensions_are_sent_once():
     service, resource = _mock_service()
     _client(service).query_metric_set(
@@ -628,6 +642,23 @@ def test_later_page_non_http_failure_keeps_collected_rows(error):
     assert type(error).__name__ in out["warning"]
 
 
+@pytest.mark.parametrize("body", [{"rows": "oops"}, {"rows": {"a": 1}}, {"rows": [1, 2]}, ["rows"]])
+def test_malformed_first_page_becomes_client_error(body):
+    service, _resource = _mock_service(pages=[body])
+    with pytest.raises(PlayStoreClientError, match="malformed response"):
+        _client(service).query_metric_set(PKG, "crashrate")
+
+
+def test_malformed_later_page_keeps_collected_rows():
+    service, _resource = _mock_service(
+        pages=[{"rows": [{"metrics": []}], "nextPageToken": "p2"}, {"rows": "oops"}]
+    )
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
+    assert len(out["rows"]) == 1
+    assert out["truncated"] is True
+    assert "malformed response" in out["warning"]
+
+
 def test_first_page_client_error_is_not_rewrapped():
     service, resource = _mock_service()
     resource.query.return_value.execute.side_effect = PlayStoreClientError("quota")
@@ -736,12 +767,33 @@ def test_list_anomalies_and_filter_options_reject_bad_package(bad):
     service.apps.assert_not_called()
 
 
-@pytest.mark.parametrize("error", [_forbidden(), OSError("reset")])
+@pytest.mark.parametrize("error", [_forbidden(), OSError("reset"), ValueError("undecodable body")])
 def test_fetch_release_filter_options_wraps_errors(error):
     service = MagicMock()
     service.apps.return_value.fetchReleaseFilterOptions.return_value.execute.side_effect = error
     with pytest.raises(PlayStoreClientError, match="release filter options"):
         _client(service).fetch_release_filter_options(PKG)
+
+
+def test_search_apps_clamps_page_size_and_handles_failures():
+    service = MagicMock()
+    search = service.apps.return_value.search
+    search.return_value.execute.return_value = {"apps": []}
+    _client(service).search_apps(max_results=5000)
+    assert search.call_args.kwargs["pageSize"] == 1000
+
+    search.return_value.execute.side_effect = _forbidden()
+    with pytest.raises(PlayStoreClientError, match="search apps"):
+        _client(service).search_apps()
+
+    search.return_value.execute.side_effect = [
+        {"apps": [{"name": "apps/a"}], "nextPageToken": "t"},
+        OSError("reset"),
+    ]
+    out = _client(service).search_apps(max_results=10)
+    assert out["apps"] == [{"name": "apps/a"}]
+    assert out["truncated"] is True
+    assert "OSError" in out["warning"]
 
 
 def test_list_anomalies_wraps_http_error():
@@ -799,6 +851,26 @@ def test_vitals_tools_route_to_metric_sets(
     assert (call.kwargs["filters"] or {}) == expected_filters
     assert out["packageName"] == PKG
     assert "truncated" in out
+
+
+def test_vitals_summary_reports_partial_data():
+    client = MagicMock()
+    client.query_crash_rate.return_value = {
+        "rows": [],
+        "truncated": True,
+        "warning": "Stopped after 3 pages",
+    }
+    client.query_anr_rate.return_value = {"rows": [], "truncated": False}
+    with patch.object(server, "get_reporting_client_from_context", return_value=client):
+        out = server.get_vitals_summary(PKG)
+    assert out["truncated"] is True
+    assert out["warning"] == "crash: Stopped after 3 pages"
+
+    client.query_crash_rate.return_value = {"rows": [], "truncated": False}
+    with patch.object(server, "get_reporting_client_from_context", return_value=client):
+        out = server.get_vitals_summary(PKG)
+    assert out["truncated"] is False
+    assert "warning" not in out
 
 
 def test_list_vitals_anomalies_reports_truncation_warning():

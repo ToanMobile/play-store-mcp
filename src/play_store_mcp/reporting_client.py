@@ -310,7 +310,11 @@ def _choose_metrics(
     allowed = spec.metrics
     if period == "HOURLY":
         allowed = tuple(m for m in spec.metrics if not m.endswith("UserWeighted"))
-    chosen = list(metrics) if metrics else [m for m in spec.default_metrics if m in allowed]
+    chosen = (
+        list(dict.fromkeys(metrics))  # drop repeats, keep order
+        if metrics
+        else [m for m in spec.default_metrics if m in allowed]
+    )
     _reject_unknown("metric", f"{metric_set} ({period})", chosen, allowed)
     return chosen
 
@@ -583,7 +587,17 @@ class ReportingClient:
                 pages.next_token = token
                 pages.warning = f"Stopped after {len(pages.items)} items: {reason}"
                 return pages
-            page = resp.get(key) or []
+            page = resp.get(key) if isinstance(resp, dict) else None
+            if page is None and isinstance(resp, dict):
+                page = []
+            if not isinstance(page, list) or not all(isinstance(i, dict) for i in page):
+                reason = f"malformed response: {key!r} is not a list of objects"
+                if not pages.items:
+                    raise PlayStoreClientError(f"Failed to {what}: {reason}")
+                self._logger.warning(f"{what}: {reason}; partial result")
+                pages.next_token = token
+                pages.warning = f"Stopped after {len(pages.items)} items: {reason}"
+                return pages
             pages.items.extend(page)
             next_token: str | None = resp.get("nextPageToken") or None
             pages.next_token = next_token
@@ -686,7 +700,8 @@ class ReportingClient:
             dimensions=["versionCode"],
             days=days,
             version_code=version_code,
-            max_rows=HARD_MAX_ROWS,
+            # Same cap as query_vitals; past it the tools report truncated.
+            max_rows=DEFAULT_MAX_ROWS,
         )
 
     def query_crash_rate(
@@ -785,7 +800,8 @@ class ReportingClient:
             return self._execute(
                 service.apps().fetchReleaseFilterOptions(name=f"apps/{package_name}")
             )
-        except (HttpError, *_TRANSPORT_ERRORS) as e:
+        except (HttpError, ValueError, *_TRANSPORT_ERRORS) as e:
+            # ValueError: an undecodable response body.
             reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
             self._logger.exception("fetchReleaseFilterOptions failed", error=str(e))
             raise PlayStoreClientError(f"Failed to fetch release filter options: {reason}") from e

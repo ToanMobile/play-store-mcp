@@ -1154,8 +1154,10 @@ def get_vitals_summary(
     """
     days = max(1, min(days, 365))
     client = get_reporting_client_from_context()
-    crash_rows = _parse_reporting_rows(client.query_crash_rate(package_name, days).get("rows", []))
-    anr_rows = _parse_reporting_rows(client.query_anr_rate(package_name, days).get("rows", []))
+    crash_raw = client.query_crash_rate(package_name, days)
+    anr_raw = client.query_anr_rate(package_name, days)
+    crash_rows = _parse_reporting_rows(crash_raw.get("rows", []))
+    anr_rows = _parse_reporting_rows(anr_raw.get("rows", []))
 
     def _aggregate(rows: list[dict[str, Any]], rate_key: str, perceived_key: str) -> dict[str, Any]:
         by_version: dict[str, Any] = {}
@@ -1203,7 +1205,21 @@ def get_vitals_summary(
         "badBehaviorThresholds": {"userPerceivedCrashRate": 0.0109, "userPerceivedAnrRate": 0.0047},
         "latestVersionSummary": summary[0] if summary else None,
         "allVersions": summary,
+        **_summary_truncation({"crash": crash_raw, "anr": anr_raw}),
     }
+
+
+def _summary_truncation(parts: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Combined ``truncated``/``warning`` of the queries behind a summary.
+
+    A summary built from partial rows must say so: its per-version averages
+    and threshold flags only cover the rows that were fetched.
+    """
+    out: dict[str, Any] = {"truncated": any(bool(raw.get("truncated")) for raw in parts.values())}
+    warnings = [f"{name}: {raw['warning']}" for name, raw in parts.items() if raw.get("warning")]
+    if warnings:
+        out["warning"] = "; ".join(warnings)
+    return out
 
 
 @mcp.tool(annotations=_READ_TOOL)
