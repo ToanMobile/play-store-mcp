@@ -138,6 +138,9 @@ ignore = [
     "SLF001",  # accessing _get_service in lifespan is intentional
     "C901",    # complexity in update_credentials is acceptable
 ]
+"src/play_store_mcp/api_get.py" = [
+    "SLF001",  # runs requests through the clients' shared _execute / edit helpers
+]
 "src/play_store_mcp/client.py" = [
     "C901",    # complexity in _get_service is acceptable for credential handling
     "BLE001",  # write methods must return a Result rather than crash the MCP

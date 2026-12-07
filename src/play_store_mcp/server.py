@@ -28,16 +28,22 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from play_store_mcp import failure_log
+from play_store_mcp import api_get, aso, doctor, failure_log, guides
 from play_store_mcp.analytics_client import AnalyticsDataClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
     DEFAULT_REGIONS_VERSION,
     PlayStoreClient,
     PlayStoreClientError,
+    changes_in_review_behavior,
 )
 from play_store_mcp.crashlytics_client import CrashlyticsClient
-from play_store_mcp.gcs_reports_client import GcsReportsClient, listing_warning
+from play_store_mcp.default_package import (
+    DefaultPackageTransform,
+    configured_package,
+    default_package,
+)
+from play_store_mcp.gcs_reports_client import BUCKET_ENV, GcsReportsClient, listing_warning
 from play_store_mcp.reporting_client import (
     DEFAULT_MAX_ROWS,
     METRIC_SETS,
@@ -423,10 +429,115 @@ def _build_transforms() -> list[Any]:
 # Initialize the MCP server
 mcp = FastMCP(
     "Play Store MCP Server",
+    instructions=guides.INSTRUCTIONS,
     lifespan=lifespan,
-    transforms=_build_transforms(),
+    # The default package goes first, so code-mode's search and schemas see it.
+    transforms=[DefaultPackageTransform(), *_build_transforms()],
 )
 mcp.add_middleware(failure_log.FailureLogMiddleware())
+
+
+# =============================================================================
+# Prompts and resources (static: no API calls)
+# =============================================================================
+
+for _prompt in guides.PROMPTS:
+    mcp.prompt(_prompt)
+
+
+def _json_resource(payload: Any) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+@mcp.resource("gplay://config", mime_type="application/json")
+def server_config() -> str:
+    """Which features this server is set up for. Flags only, no values."""
+    credentials = _shared_state["client"] is not None or any(
+        os.environ.get(name, "").strip()
+        for name in ("GOOGLE_PLAY_STORE_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS")
+    )
+    return _json_resource(
+        {
+            "read_only": READ_ONLY,
+            "code_mode": _code_mode_enabled(),
+            "server_credentials_configured": credentials,
+            "bulk_reports_bucket_configured": bool(os.environ.get(BUCKET_ENV, "").strip()),
+            "default_package_configured": configured_package() is not None,
+            "failure_log_enabled": failure_log.enabled(),
+            "changes_in_review": changes_in_review_behavior() or "Google default (cancel review)",
+        }
+    )
+
+
+@mcp.resource("gplay://specs/store-images", mime_type="application/json")
+def store_image_specs_resource() -> str:
+    """Size, format and count requirements for every Store listing image type."""
+    return _json_resource(aso.image_specs())
+
+
+@mcp.resource("gplay://specs/vitals-metric-sets", mime_type="application/json")
+def vitals_metric_sets_resource() -> str:
+    """Metrics, dimensions and periods accepted by query_vitals."""
+    return _json_resource(guides.vitals_metric_sets())
+
+
+@mcp.resource("gplay://specs/report-kinds", mime_type="application/json")
+def report_kinds_resource() -> str:
+    """Bulk report kinds for get_stats_report and the other report tools."""
+    return _json_resource(guides.report_kinds())
+
+
+# =============================================================================
+# Any GET method
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def play_api_get(
+    method: str,
+    params: dict[str, Any] | None = None,
+    package_name: str | None = None,
+    api: str = "publisher",
+) -> dict[str, Any]:
+    """Call any documented GET method of the Play APIs by its dotted name.
+
+    Use it for fields or methods that have no tool of their own. Only GET
+    methods run: writes and file downloads are refused. Order, purchase and
+    user methods return personal data, so call them only when asked to.
+
+    Examples: method="edits.tracks.list"; method="monetization.subscriptions.get"
+    with params={"productId": "pro"}; api="reporting",
+    method="vitals.crashrate.get" with
+    params={"name": "apps/com.example.app/crashRateMetricSet"}.
+
+    edits.* methods need no editId: a temporary edit is created, then deleted
+    without being committed, so nothing is published.
+
+    Args:
+        method: Dotted method name from the API reference. An unknown name
+            returns the available ones.
+        params: Parameters by their API names (packageName, productId, ...).
+            "fields" takes a Google field mask to shorten the response.
+        package_name: Fills packageName when params does not have it
+        api: "publisher" (androidpublisher v3) or "reporting"
+            (playdeveloperreporting v1beta1)
+
+    Returns:
+        The API's JSON under "response", or its first 100,000 characters under
+        "response_text" with truncated=true
+    """
+
+    def _call() -> dict[str, Any]:
+        spec = api_get.resolve(api, method)
+        arguments = dict(params or {})
+        if "packageName" in spec.parameters and arguments.get("packageName") is None:
+            arguments["packageName"] = package_name or default_package()
+        client = (
+            get_reporting_client_from_context() if api == "reporting" else get_client_from_context()
+        )
+        return api_get.call(client, api, method, arguments)
+
+    return _report_errors(_call)
 
 
 # =============================================================================
@@ -4550,7 +4661,8 @@ def validate_listing_text(
     """Validate store listing text lengths before updating.
 
     Args:
-        title: App title (max 50 characters)
+        title: App title (max 50 characters here; Play Console's own limit is
+            30, see check_aso_metadata)
         short_description: Short description (max 80 characters)
         full_description: Full description (max 4000 characters)
 
@@ -4564,6 +4676,62 @@ def validate_listing_text(
         "valid": len(errors) == 0,
         "errors": [error.model_dump() for error in errors],
     }
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def check_aso_metadata(
+    title: str | None = None,
+    short_description: str | None = None,
+    full_description: str | None = None,
+) -> dict[str, Any]:
+    """Check listing text against Google's published limits and style rules.
+
+    Limits: title 30, short description 80, full description 4000 characters.
+    Also warns about emoji, line breaks and repeated punctuation in the short
+    description. Makes no API call; only the fields you pass are checked.
+
+    Args:
+        title: App name
+        short_description: Short description
+        full_description: Full description
+
+    Returns:
+        valid, errors, warnings and the length, limit and remaining
+        characters of each field, with the Google help pages used
+    """
+    return aso.check_metadata(title, short_description, full_description)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_locale_coverage(
+    package_name: str, target_locales: list[str] | None = None
+) -> dict[str, Any]:
+    """Show which locales have a Store listing and which are missing.
+
+    Reads the listings through a temporary edit that is deleted, never
+    committed.
+
+    Args:
+        package_name: App package name
+        target_locales: Locales you want to cover (e.g. ["en-US", "vi"]); adds
+            "missing" and "extra" to the result
+
+    Returns:
+        present locales, count, and incomplete ones with their empty fields
+    """
+    client = get_client_from_context()
+    listings = [listing.model_dump() for listing in client.list_all_listings(package_name)]
+    return {"package_name": package_name, **aso.locale_coverage(listings, target_locales)}
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_store_image_specs() -> dict[str, Any]:
+    """List the size, format and count requirements of Store listing images.
+
+    Keys are the image_type values of upload_image and list_images. Makes no
+    API call; the numbers come from Google's help page, cited in the result.
+    """
+    return aso.image_specs()
 
 
 # =============================================================================
@@ -5521,8 +5689,14 @@ def _run_http(transport: str, host: str, port: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run the Play Store MCP Server."""
-    parser = argparse.ArgumentParser(description="Play Store MCP Server")
+    """Run the Play Store MCP Server, or ``doctor`` if that is the first argument."""
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["doctor"]:
+        raise SystemExit(doctor.main(arguments[1:]))
+    parser = argparse.ArgumentParser(
+        description="Play Store MCP Server",
+        epilog="Run 'play-store-mcp doctor' to check credentials and API access.",
+    )
     parser.add_argument(
         "--transport",
         choices=["stdio", "sse", "streamable-http"],
@@ -5568,7 +5742,7 @@ def main(argv: list[str] | None = None) -> None:
             "authenticating proxy (or set PLAY_STORE_MCP_ALLOW_UNAUTHENTICATED=1)"
         ),
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
 
     if args.credentials:
         os.environ["GOOGLE_PLAY_STORE_CREDENTIALS"] = args.credentials

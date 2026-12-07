@@ -20,12 +20,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is now `{reviews, count, truncated, untrusted_content_note}`, plus `warning`
 > when paging stopped early.
 
-### Added (fork) — robustness
+### Added (fork) — robustness, read utilities, ASO
+- `play_api_get`: any documented GET method of androidpublisher v3 or
+  playdeveloperreporting v1beta1 by dotted name, checked against the bundled
+  discovery documents. Writes, downloads, unknown parameters and unsafe path
+  values are refused before a request is made; `edits.*` reads use a temporary
+  edit that is deleted, never committed; responses over 100,000 characters are
+  cut.
+- ASO tools: `check_aso_metadata`, `list_locale_coverage`,
+  `list_store_image_specs`. The limits come from Google's help pages (answers
+  9859152 and 9866151, read 2026-12-07) and are cited in the results.
+- `play-store-mcp doctor`: checks the credentials, the Reporting and Publisher
+  APIs and the bulk reports bucket with GET requests only. Exit code 1 if a
+  check failed; `--json` for scripts.
+- `PLAY_STORE_MCP_DEFAULT_PACKAGE` makes `package_name` optional on read tools.
+  Write tools still require it, and requests with their own credentials never
+  use it.
 - `PLAY_STORE_MCP_FAILURE_LOG=1` appends failed tool calls to a JSON-lines file
   with secrets redacted (ported from upstream #191; code-mode source is never
   written).
 - `PLAY_STORE_MCP_CHANGES_IN_REVIEW=error` refuses a commit while the app has
   changes in review, instead of cancelling that review (from upstream #223).
+- Server instructions, five prompts (`release_health_check`, `review_triage`,
+  `store_listing_audit`, `publish_screenshots`, `declare_data_safety`) and four
+  static resources (`gplay://config`, `gplay://specs/…`).
 
 ### Changed (fork) — robustness
 - A connection Google closed while idle no longer breaks every later call:

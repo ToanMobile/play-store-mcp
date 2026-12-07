@@ -221,6 +221,25 @@ export CODE_MODE=0
 
 Under code mode one `execute` call can invoke up to 50 tool calls (including mutations) behind a single approval. Read-only enforcement still applies inside the sandbox, so pair it with `--read-only` / `PLAY_STORE_MCP_READ_ONLY=1` unless you need writes.
 
+### Checking Your Setup
+
+```bash
+play-store-mcp doctor --package com.example.app
+```
+
+Checks the service account, the Reporting and Publisher APIs and, if
+`PLAY_STORE_GCS_BUCKET` or `--bucket` is set, the bulk reports bucket. It only
+reads, prints what to fix, and exits with 1 if a check failed (`--json` for
+scripts).
+
+### Prompts and Resources
+
+Clients that support MCP prompts get `release_health_check`, `review_triage`,
+`store_listing_audit`, `publish_screenshots` and `declare_data_safety`. The
+resources `gplay://config` (which features are set up, without any values) and
+`gplay://specs/store-images`, `gplay://specs/vitals-metric-sets`,
+`gplay://specs/report-kinds` are static and need no credentials.
+
 ## 🔧 MCP Client Configuration
 
 ### Claude Desktop
@@ -355,6 +374,20 @@ Add to `.kiro/settings/mcp.json`:
 | `validate_track` | Validate track name |
 | `validate_listing_text` | Validate store listing text lengths |
 
+### Store Listing Optimization Tools (read-only)
+
+| Tool | Description |
+| --- | --- |
+| `check_aso_metadata` | Check title (30), short (80) and full description (4000) against Google's published limits and style rules; no API call |
+| `list_locale_coverage` | Locales with a listing, incomplete ones, and those missing from `target_locales` |
+| `list_store_image_specs` | Size, format and count requirements per image type, with the Google help page they come from |
+
+### Any GET Method
+
+| Tool | Description |
+| --- | --- |
+| `play_api_get` | Call any documented GET method by dotted name, e.g. `edits.tracks.list` or, with `api="reporting"`, `vitals.crashrate.get`. Writes and downloads are refused |
+
 ### Batch Operations Tools
 
 | Tool | Description |
@@ -454,6 +487,7 @@ partial set of files.
 | `PLAY_STORE_MCP_UPLOAD_TIMEOUT` | Socket read timeout, in seconds, for artifact uploads (APK, AAB, mapping, expansion, internal app sharing). Play can take many minutes to answer a large upload; when the client gives up first the real HTTP status is lost and the failure looks like a network fault | No (default: 1200) |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (path-traversal / arbitrary-write protection). Downloads are always confined; defaults to the working directory when unset | No (defaults to cwd); **recommended** for network/hosted deployments — the server warns if unset |
 | `PLAY_STORE_GCS_BUCKET` | Play bulk-reports bucket (`gs://pubsite_prod_rev_…`, from Play Console "Copy Cloud Storage URI") for the bulk report tools | Only for the bulk report tools |
+| `PLAY_STORE_MCP_DEFAULT_PACKAGE` | App used when a **read** tool is called without `package_name`. Write tools always need it, and requests with their own credentials never use the default | No |
 | `PLAY_STORE_MCP_CHANGES_IN_REVIEW` | What a commit does when the app has changes in review: `cancel` cancels that review and submits everything (Google's default), `error` refuses the commit. An unknown value counts as `error` | No |
 | `PLAY_STORE_MCP_FAILURE_LOG` | Set to `1` to append failed tool calls to a JSON-lines file. Arguments named like secrets (tokens, credentials, keys) are redacted; other arguments are written | No (default: off) |
 | `PLAY_STORE_MCP_FAILURE_LOG_PATH` | Path of that file; it is rotated at 5 MB | No (default: `~/.local/state/play-store-mcp/tool-failures.jsonl`) |
