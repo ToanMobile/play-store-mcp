@@ -852,7 +852,7 @@ class TestUpdateListingErrors:
             "fullDescription": "Old desc",
             "shortDescription": "Old short",
         }
-        mock_edits.listings.return_value.update.return_value.execute.side_effect = _make_http_error(
+        mock_edits.listings.return_value.patch.return_value.execute.side_effect = _make_http_error(
             403
         )
         mock_edits.delete.return_value.execute.return_value = None
@@ -875,7 +875,7 @@ class TestUpdateListingErrors:
         mock_edits = _mock_service.edits.return_value
         mock_edits.insert.return_value.execute.return_value = {"id": "edit-123"}
         mock_edits.listings.return_value.get.return_value.execute.return_value = {}
-        mock_edits.listings.return_value.update.return_value.execute.side_effect = RuntimeError(
+        mock_edits.listings.return_value.patch.return_value.execute.side_effect = RuntimeError(
             "boom"
         )
         mock_edits.delete.return_value.execute.return_value = None
@@ -1704,7 +1704,7 @@ class TestUpdateListingVideo:
         client: PlayStoreClient,
         _mock_service: MagicMock,
     ) -> None:
-        """update_listing with a video arg includes it in the update body."""
+        """update_listing with a video arg sends only the video."""
         mock_edits = _mock_service.edits.return_value
         mock_edits.insert.return_value.execute.return_value = {"id": "edit-123"}
         mock_edits.listings.return_value.get.return_value.execute.return_value = {
@@ -1712,7 +1712,7 @@ class TestUpdateListingVideo:
             "fullDescription": "Old desc",
             "shortDescription": "Old short",
         }
-        mock_edits.listings.return_value.update.return_value.execute.return_value = {}
+        mock_edits.listings.return_value.patch.return_value.execute.return_value = {}
         mock_edits.commit.return_value.execute.return_value = {}
 
         result = client.update_listing(
@@ -1722,5 +1722,5 @@ class TestUpdateListingVideo:
         )
 
         assert result.success is True
-        update_call = mock_edits.listings.return_value.update.call_args
-        assert update_call.kwargs["body"]["video"] == "https://youtube.com/watch?v=abc"
+        patch_call = mock_edits.listings.return_value.patch.call_args
+        assert patch_call.kwargs["body"] == {"video": "https://youtube.com/watch?v=abc"}

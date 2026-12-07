@@ -96,6 +96,7 @@ SCOPES = ["https://www.googleapis.com/auth/androidpublisher"]
 # token_uri (e.g. from an untrusted per-request credential header) from
 # being used as an SSRF primitive during credential refresh.
 _ResultT = TypeVar("_ResultT", bound=OperationResult)
+_ChangeT = TypeVar("_ChangeT")
 
 # Retry configuration
 MAX_RETRIES = 3
@@ -327,6 +328,50 @@ def _validate_track_name(track: str) -> None:
     reason = _unsafe_track_name_reason(track)
     if reason:
         raise PlayStoreClientError(f"Invalid track name {track[:200]!r}: {reason}")
+
+
+# Language tags and expansion file types are placed in resource paths.
+_LANGUAGE_TAG_PATTERN = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+MAX_RELEASE_NOTES_LENGTH = 500
+_STANDARD_TRACKS = frozenset({"production", "beta", "alpha", "internal", "qa"})
+_FORM_FACTOR_PREFIXES = {"DEFAULT": "", "WEAR": "wear:", "AUTOMOTIVE": "automotive:"}
+
+
+def _validate_language(language: str, name: str = "language") -> None:
+    if not _LANGUAGE_TAG_PATTERN.fullmatch(language):
+        raise PlayStoreClientError(f"{name} must be a BCP-47 tag such as en-US or vi")
+
+
+def _require_text(**values: str) -> None:
+    """Refuse empty identifiers: in a resource path they would address something else."""
+    for name, value in values.items():
+        if not value.strip():
+            raise PlayStoreClientError(f"{name} must not be empty")
+
+
+_UNKNOWN_OUTCOME = "The change may have been applied: read the current state before trying again."
+
+
+def _outcome_unknown(error: BaseException) -> bool:
+    """Whether a write that failed like this may still have taken effect."""
+    if isinstance(error, HttpError):
+        return int(error.resp.status) >= 500
+    return isinstance(error, _NETWORK_ERRORS)
+
+
+@contextlib.contextmanager
+def _write_errors(what: str, *, sent_once: bool = False) -> Iterator[None]:
+    """Turn failures of a write into PlayStoreClientError.
+
+    ``sent_once`` marks a write that takes effect by itself rather than at the
+    commit of an edit, so that an unclear answer leaves its outcome unknown.
+    """
+    try:
+        yield
+    except (HttpError, *_NETWORK_ERRORS) as e:
+        reason = e.reason if isinstance(e, HttpError) else f"no answer ({type(e).__name__})"
+        unknown = f" {_UNKNOWN_OUTCOME}" if sent_once and _outcome_unknown(e) else ""
+        raise PlayStoreClientError(f"Failed to {what}: {reason}.{unknown}") from e
 
 
 def _timeout_from_env(env_var: str, default: float) -> float:
@@ -867,6 +912,30 @@ class PlayStoreClient:
             kwargs["changesInReviewBehavior"] = behavior
         self._execute(service.edits().commit(**kwargs))
         self._logger.debug("Committed edit", package_name=package_name, edit_id=edit_id)
+
+    def _change_in_edit(
+        self, package_name: str, change: Callable[[AndroidPublisherResource, str], _ChangeT]
+    ) -> _ChangeT:
+        """Run ``change(service, edit_id)`` in a new edit and commit it.
+
+        If anything fails before the commit, the edit is discarded. A commit
+        without a clear answer raises an error that says so.
+        """
+        service = self._get_service()
+        edit_id = self._create_edit(package_name)
+        committing = False
+        try:
+            result = change(service, edit_id)
+            committing = True
+            self._commit_edit(package_name, edit_id)
+        except Exception as e:
+            if committing and _outcome_unknown(e):
+                raise PlayStoreClientError(
+                    f"Google did not confirm the commit ({type(e).__name__}). {_UNKNOWN_OUTCOME}"
+                ) from e
+            self._delete_edit(package_name, edit_id)
+            raise
+        return result
 
     def _delete_edit(self, package_name: str, edit_id: str) -> None:
         """Delete an edit without committing.
@@ -4523,71 +4592,58 @@ class PlayStoreClient:
             Update result.
         """
         self._logger.info("Updating store listing", package_name=package_name, language=language)
-        edit_id: str | None = None
-        try:
-            service = self._get_service()
-            edit_id = self._create_edit(package_name)
+        given = {
+            "title": title,
+            "fullDescription": full_description,
+            "shortDescription": short_description,
+            "video": video,
+        }
+        fields = {name: value for name, value in given.items() if value is not None}
 
-            # Get current listing
+        def change(service: AndroidPublisherResource, edit_id: str) -> None:
             try:
-                current_listing = self._execute(
+                self._execute(
                     service.edits()
                     .listings()
                     .get(packageName=package_name, editId=edit_id, language=language)
                 )
-            except HttpError:
-                current_listing = {}
-
-            # Build update body with only provided fields
-            update_body: dict[str, Any] = {}
-            if title is not None:
-                update_body["title"] = title
-            else:
-                update_body["title"] = current_listing.get("title", "")
-
-            if full_description is not None:
-                update_body["fullDescription"] = full_description
-            else:
-                update_body["fullDescription"] = current_listing.get("fullDescription", "")
-
-            if short_description is not None:
-                update_body["shortDescription"] = short_description
-            else:
-                update_body["shortDescription"] = current_listing.get("shortDescription", "")
-
-            if video is not None:
-                update_body["video"] = video
-
-            # Update listing
-            self._execute(
-                service.edits()
-                .listings()
-                .update(
-                    packageName=package_name,
-                    editId=edit_id,
-                    language=language,
-                    body=update_body,
+            except HttpError as e:
+                # Only a 404 means that there is no listing to keep.
+                if int(e.resp.status) != 404:
+                    raise
+                self._execute(
+                    service.edits()
+                    .listings()
+                    .update(
+                        packageName=package_name,
+                        editId=edit_id,
+                        language=language,
+                        body={"language": language, **fields},
+                    )
                 )
-            )
+            else:
+                self._execute(
+                    service.edits()
+                    .listings()
+                    .patch(packageName=package_name, editId=edit_id, language=language, body=fields)
+                )
 
-            self._commit_edit(package_name, edit_id)
-
-            return ListingUpdateResult(
-                success=True,
-                package_name=package_name,
-                language=language,
-                message=f"Successfully updated listing for {language}",
-            )
-
+        try:
+            self._change_in_edit(package_name, change)
         except Exception as e:
             return self._fail_result(
                 ListingUpdateResult,
                 "Failed to update listing",
                 e,
-                edit_id=edit_id,
                 package_name=package_name,
                 language=language,
             )
+        return ListingUpdateResult(
+            success=True,
+            package_name=package_name,
+            language=language,
+            message=f"Successfully updated listing for {language}",
+        )
 
     def list_all_listings(self, package_name: str) -> list[Listing]:
         """List all store listings for all languages.
@@ -6718,3 +6774,273 @@ class PlayStoreClient:
             raise PlayStoreClientError(
                 self._upload_failure_message("internal app sharing bundle", e)
             ) from e
+
+    # =========================================================================
+    # App details, listings, tracks and APK settings (committed edits)
+    # =========================================================================
+
+    def update_app_details(self, package_name: str, details: dict[str, str]) -> dict[str, Any]:
+        """Change the given contact fields or the default language; keep the others."""
+        self._logger.info("Updating app details", package_name=package_name)
+        with _write_errors("update app details"):
+            return self._change_in_edit(
+                package_name,
+                lambda service, edit_id: self._execute(
+                    service.edits()
+                    .details()
+                    .patch(packageName=package_name, editId=edit_id, body=details)
+                ),
+            )
+
+    def delete_listing(self, package_name: str, language: str) -> None:
+        """Delete the store listing of one language."""
+        self._logger.info("Deleting store listing", package_name=package_name, language=language)
+        with _write_errors("delete the listing"):
+            self._change_in_edit(
+                package_name,
+                lambda service, edit_id: self._execute(
+                    service.edits()
+                    .listings()
+                    .delete(packageName=package_name, editId=edit_id, language=language)
+                ),
+            )
+
+    def delete_all_listings(self, package_name: str) -> None:
+        """Delete the store listings of every language."""
+        self._logger.info("Deleting all store listings", package_name=package_name)
+        with _write_errors("delete all listings"):
+            self._change_in_edit(
+                package_name,
+                lambda service, edit_id: self._execute(
+                    service.edits().listings().deleteall(packageName=package_name, editId=edit_id)
+                ),
+            )
+
+    def create_track(self, package_name: str, track: str, form_factor: str) -> dict[str, Any]:
+        """Create a closed testing track."""
+        _validate_package_name(package_name)
+        _validate_track_name(track)
+        if form_factor not in _FORM_FACTOR_PREFIXES:
+            raise PlayStoreClientError(
+                f"form_factor must be one of: {', '.join(_FORM_FACTOR_PREFIXES)}"
+            )
+        prefix, _, name = track.rpartition(":")
+        expected = _FORM_FACTOR_PREFIXES[form_factor]
+        if (f"{prefix}:" if prefix else "") != expected:
+            raise PlayStoreClientError(
+                f"With form_factor {form_factor} the track name must start with "
+                f"{expected!r} (e.g. {expected}my-testers)"
+                if expected
+                else "A track name with a prefix such as wear: needs the matching form_factor"
+            )
+        if not name.strip() or name in _STANDARD_TRACKS:
+            raise PlayStoreClientError(
+                f"{track!r} is not a name for a new track: production, beta, alpha, internal and "
+                "qa already exist"
+            )
+        self._logger.info("Creating track", package_name=package_name, track=track)
+        with _write_errors("create the track"):
+            return self._change_in_edit(
+                package_name,
+                lambda service, edit_id: self._execute(
+                    service.edits()
+                    .tracks()
+                    .create(
+                        packageName=package_name,
+                        editId=edit_id,
+                        body={
+                            "track": track,
+                            "type": "CLOSED_TESTING",
+                            "formFactor": form_factor,
+                        },
+                    )
+                ),
+            )
+
+    def update_release_notes(
+        self, package_name: str, track: str, version_code: int, release_notes: dict[str, str]
+    ) -> dict[str, str]:
+        """Set the notes of the given languages on one release; keep everything else."""
+        _validate_package_name(package_name)
+        _validate_track_name(track)
+        if not release_notes:
+            raise PlayStoreClientError("release_notes must have at least one language")
+        for language, text in release_notes.items():
+            _validate_language(language, "release_notes language")
+            if len(text) > MAX_RELEASE_NOTES_LENGTH:
+                raise PlayStoreClientError(
+                    f"The release_notes for {language} have {len(text)} characters; Google Play "
+                    f"allows {MAX_RELEASE_NOTES_LENGTH}"
+                )
+        self._logger.info("Updating release notes", package_name=package_name, track=track)
+
+        def change(service: AndroidPublisherResource, edit_id: str) -> dict[str, str]:
+            current = self._execute(
+                service.edits().tracks().get(packageName=package_name, editId=edit_id, track=track)
+            )
+            releases = current.get("releases", [])
+            release = next(
+                (r for r in releases if str(version_code) in map(str, r.get("versionCodes", []))),
+                None,
+            )
+            if release is None:
+                raise PlayStoreClientError(f"Version {version_code} is not in track {track}")
+            notes = {n["language"]: n.get("text", "") for n in release.get("releaseNotes", [])}
+            notes |= release_notes
+            release["releaseNotes"] = [
+                {"language": language, "text": text} for language, text in notes.items()
+            ]
+            self._execute(
+                service.edits()
+                .tracks()
+                .update(
+                    packageName=package_name,
+                    editId=edit_id,
+                    track=track,
+                    body={"track": track, "releases": releases},
+                )
+            )
+            return notes
+
+        with _write_errors("update the release notes"):
+            return self._change_in_edit(package_name, change)
+
+    def set_expansion_file_reference(
+        self,
+        package_name: str,
+        version_code: int,
+        references_version: int,
+        expansion_file_type: str,
+    ) -> dict[str, Any]:
+        """Make an APK use the expansion file of another APK."""
+        _validate_package_name(package_name)
+        if expansion_file_type not in ("main", "patch"):
+            raise PlayStoreClientError("expansion_file_type must be main or patch")
+        if min(version_code, references_version) < 1 or version_code == references_version:
+            raise PlayStoreClientError(
+                "references_version must be the version code of another APK (both positive)"
+            )
+        self._logger.info("Setting expansion file reference", package_name=package_name)
+        with _write_errors("set the expansion file reference"):
+            return self._change_in_edit(
+                package_name,
+                lambda service, edit_id: self._execute(
+                    service.edits()
+                    .expansionfiles()
+                    .update(
+                        packageName=package_name,
+                        editId=edit_id,
+                        apkVersionCode=version_code,
+                        expansionFileType=expansion_file_type,
+                        body={"referencesVersion": references_version},
+                    )
+                ),
+            )
+
+    def add_externally_hosted_apk(self, package_name: str, apk: dict[str, Any]) -> dict[str, Any]:
+        """Register an APK that the organization hosts itself (managed Google Play)."""
+        _validate_package_name(package_name)
+        if not str(apk.get("externallyHostedUrl", "")).startswith("https://"):
+            raise PlayStoreClientError("apk.externallyHostedUrl must be an https URL")
+        if apk.get("packageName", package_name) != package_name:
+            raise PlayStoreClientError("apk.packageName differs from package_name")
+        self._logger.info("Adding externally hosted APK", package_name=package_name)
+        with _write_errors("add the externally hosted APK"):
+            return self._change_in_edit(
+                package_name,
+                lambda service, edit_id: self._execute(
+                    service.edits()
+                    .apks()
+                    .addexternallyhosted(
+                        packageName=package_name,
+                        editId=edit_id,
+                        body={"externallyHostedApk": {**apk, "packageName": package_name}},
+                    )
+                ),
+            )
+
+    # =========================================================================
+    # Writes that take effect at once (sent once, never repeated on a 5xx)
+    # =========================================================================
+
+    def batch_update_in_app_products(
+        self,
+        package_name: str,
+        products: list[dict[str, Any]],
+        allow_missing: bool = False,
+        auto_convert_missing_prices: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Update (or with ``allow_missing`` create) up to 100 managed products."""
+        _validate_package_name(package_name)
+        if not 1 <= len(products) <= 100:
+            raise PlayStoreClientError("products must have 1 to 100 items")
+        skus = [product.get("sku") for product in products]
+        if not all(isinstance(sku, str) and sku.strip() for sku in skus):
+            raise PlayStoreClientError("Every product needs a sku")
+        if len(set(skus)) != len(skus):
+            raise PlayStoreClientError("products must all have different SKUs")
+        if any(product.get("packageName", package_name) != package_name for product in products):
+            raise PlayStoreClientError("A product's packageName differs from package_name")
+        if any(product.get("purchaseType") == "subscription" for product in products):
+            raise PlayStoreClientError(
+                "This method is not for subscriptions; use batch_update_subscriptions"
+            )
+        self._logger.info(
+            "Batch updating in-app products", package_name=package_name, count=len(products)
+        )
+        service = self._get_service()
+        with _write_errors("update in-app products", sent_once=True):
+            response = self._execute(
+                service.inappproducts().batchUpdate(
+                    packageName=package_name,
+                    body={
+                        "requests": [
+                            {
+                                "packageName": package_name,
+                                "sku": product["sku"],
+                                "inappproduct": {**product, "packageName": package_name},
+                                "allowMissing": allow_missing,
+                                "autoConvertMissingPrices": auto_convert_missing_prices,
+                            }
+                            for product in products
+                        ]
+                    },
+                )
+            )
+        updated: list[dict[str, Any]] = response.get("inappproducts", [])
+        return updated
+
+    def acknowledge_subscription_purchase(
+        self,
+        package_name: str,
+        subscription_id: str,
+        token: str,
+        developer_payload: str | None = None,
+    ) -> None:
+        """Acknowledge a subscription purchase."""
+        _validate_package_name(package_name)
+        _require_text(subscription_id=subscription_id, purchase_token=token)
+        self._logger.info("Acknowledging subscription purchase", package_name=package_name)
+        service = self._get_service()
+        with _write_errors("acknowledge the purchase", sent_once=True):
+            self._execute(
+                service.purchases()
+                .subscriptions()
+                .acknowledge(
+                    packageName=package_name,
+                    subscriptionId=subscription_id,
+                    token=token,
+                    body={"developerPayload": developer_payload} if developer_payload else {},
+                )
+            )
+
+    def review_refund(self, package_name: str, order_id: str, review: dict[str, Any]) -> None:
+        """Send the developer's answer to a pending refund review."""
+        self._logger.info("Answering refund review", package_name=package_name)
+        service = self._get_service()
+        with _write_errors("answer the refund review", sent_once=True):
+            self._execute(
+                service.orders().reviewrefund(
+                    packageName=package_name, orderId=order_id, body=review
+                )
+            )

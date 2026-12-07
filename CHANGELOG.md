@@ -20,6 +20,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > is now `{reviews, count, truncated, untrusted_content_note}`, plus `warning`
 > when paging stopped early.
 
+> **Breaking — the server is read-only by default.** Write tools need
+> `PLAY_STORE_MCP_ALLOW_WRITES=1` or `--allow-writes`. `PLAY_STORE_MCP_READ_ONLY`
+> and `--read-only` still win, and a value such as `enabled` now counts as on.
+
+### Added (fork) — write tools
+- `update_app_details`, `delete_listing`, `delete_all_listings`, `create_track`,
+  `update_release_notes`, `set_expansion_file_reference`,
+  `add_externally_hosted_apk`, `batch_update_in_app_products`,
+  `acknowledge_subscription_purchase`, `review_refund`.
+- `delete_listing`, `delete_all_listings` and `review_refund` need a second call with
+  the `confirm_token` of the first, which only previews.
+- If Google does not answer one of these writes or its commit, the error says
+  that the change may have been applied.
+- Not added on purpose: app signing key enrollment and rotation (cannot be
+  undone), methods Google marks as deprecated, and the methods for third-party
+  app stores.
+
+### Fixed (fork) — `update_listing` lost data
+- It cleared the video when `video` was not given, and replaced the texts that
+  were not given with empty ones when the current listing could not be read. It now
+  patches only the given fields and stops if the listing cannot be read.
+
 ### Added (fork) — public Play Store pages
 - `get_public_listing`, `list_public_developer_apps` and
   `browse_public_category` read the public pages of any app. Off unless

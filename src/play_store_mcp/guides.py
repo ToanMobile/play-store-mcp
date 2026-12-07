@@ -34,7 +34,10 @@ Rules:
 - `truncated: true` means there is more data than was returned. Say so when reporting it.
 - Read order and purchase data only when the user asks: it is about individual customers.
 - Writes (deploys, rollouts, refunds, replies, listing changes) reach real users. Confirm the app, \
-track and values with the user first.
+track and values with the user first. They are off unless the operator allowed them; do not look \
+for a way around that.
+- A result with `confirmation_required: true` changed nothing. Show its preview and wait for the \
+user's answer before you send the confirm_token.
 - {UNTRUSTED_CONTENT_NOTE}
 """
 

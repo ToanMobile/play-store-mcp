@@ -97,7 +97,8 @@ Clients must then send `Authorization: Bearer <token>` on every request.
 | `PLAY_STORE_MCP_ADMIN_TOKEN` | Require `Authorization: Bearer <token>` on the `/credentials` endpoint (needed behind a reverse proxy, where the localhost check is insufficient) | No | — |
 | `PLAY_STORE_MCP_AUTH_TOKEN` | Require `Authorization: Bearer <token>` on every HTTP request (`/health` and `/credentials` exempt). CLI: `--auth-token` | **Yes** for `sse`/`streamable-http` on a non-loopback host | — |
 | `PLAY_STORE_MCP_ALLOW_UNAUTHENTICATED` | Set to `1` to allow a non-loopback bind without an auth token (only behind an authenticating proxy). CLI: `--allow-unauthenticated` | No | — |
-| `PLAY_STORE_MCP_READ_ONLY` | Disable all write operations | No | — |
+| `PLAY_STORE_MCP_ALLOW_WRITES` | Set to `1` to enable the tools that change data. CLI: `--allow-writes` | No | off (read-only) |
+| `PLAY_STORE_MCP_READ_ONLY` | Keep writes disabled whatever else is set. CLI: `--read-only` | No | — |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (guards against path traversal / arbitrary-file overwrite). Downloads are **always** confined; a destination outside this directory is rejected. **Recommended** for network/hosted deployments (`sse`/`streamable-http`) — the server warns if it is unset and falls back to the working directory, which may be read-only on some hosts (e.g. set it to `/tmp/play-store-downloads` on Render). | No (defaults to cwd) | cwd |
 | `CODE_MODE` | Set to `0` to opt out of the code-mode transform and use the classic tool list | No | on |
 
@@ -156,19 +157,25 @@ Per-request credentials are isolated — each request uses only the credentials 
 
 ## Read-Only Mode
 
-Enable read-only mode to guarantee the server performs no writes against the Play Developer or Firebase Crashlytics APIs — useful for demos, audits, or pointing at a production app. When active, all write/mutating tools (deploy, promote, rollout control, review replies, Crashlytics issue closing, listing/tester updates, catalog create/update/delete, purchase management, uploads, etc.) return an error and never contact the API; all read and validation tools work normally.
+The server is read-only **by default**. All write/mutating tools (deploy, promote, rollout control, review replies, Crashlytics issue closing, listing/tester updates, catalog create/update/delete, purchase management, uploads, etc.) return an error and never contact the API; all read and validation tools work normally.
 
-Enable it with the CLI flag:
+Allow writes with the CLI flag:
 
 ```bash
-play-store-mcp --read-only
+play-store-mcp --allow-writes
 ```
 
 Or the environment variable (truthy values: `1`, `true`, `yes`, `on`):
 
 ```bash
-export PLAY_STORE_MCP_READ_ONLY=1
+export PLAY_STORE_MCP_ALLOW_WRITES=1
 ```
+
+`--read-only` and `PLAY_STORE_MCP_READ_ONLY` always win over both. Every value of `PLAY_STORE_MCP_READ_ONLY` except empty, `0`, `false`, `no` and `off` counts as on.
+
+### Two-step confirmation
+
+`delete_listing`, `delete_all_listings` and `review_refund` change nothing on the first call: it returns a preview and a `confirm_token`. The second call, with the same arguments and the token, writes. A token works once, for 10 minutes, and not after the listing has changed or the server has restarted. It makes the model show the effect first, but a model could make both calls by itself, so keep approving write tools in the client.
 
 ## Code Mode (Experimental, enabled by default)
 
@@ -182,13 +189,12 @@ Code mode replaces the individual tools with three meta-tools — `search`,
 short script that calls them in a sandbox, rather than receiving the full tool
 list on every request. This cuts the per-request tool-list token overhead.
 
-!!! warning "Pair with read-only unless you need writes"
+!!! warning "Allow writes only if you need them"
     Under code mode a single `execute` call can invoke up to 50 tool calls —
     including mutating operations (`deploy_app`, `refund_order`, `delete_*`,
     `batch_*`) — behind one approval, rather than the client approving each call.
-    Read-only enforcement still applies inside the sandbox, so if the deployment
-    does not need writes, run code mode with `--read-only` /
-    `PLAY_STORE_MCP_READ_ONLY=1` to block those operations.
+    Read-only enforcement still applies inside the sandbox, so leave writes
+    disabled (the default) if the deployment does not need them.
 
 The `execute` meta-tool runs in the Monty sandbox, which is a base
 dependency — no extra install needed; a plain `pip install play-store-mcp`

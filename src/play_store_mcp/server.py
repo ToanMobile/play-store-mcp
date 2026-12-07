@@ -28,13 +28,16 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from play_store_mcp import api_get, aso, doctor, failure_log, guides, public_store
+from play_store_mcp import api_get, aso, confirmation, doctor, failure_log, guides, public_store
 from play_store_mcp.analytics_client import AnalyticsDataClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
     DEFAULT_REGIONS_VERSION,
     PlayStoreClient,
     PlayStoreClientError,
+    _require_text,
+    _validate_language,
+    _validate_package_name,
     changes_in_review_behavior,
 )
 from play_store_mcp.crashlytics_client import CrashlyticsClient
@@ -336,23 +339,31 @@ def _validate_rollout(pct: float) -> str | None:
     return None
 
 
+def _env_allow_writes() -> bool:
+    """Return True if PLAY_STORE_MCP_ALLOW_WRITES is set to a truthy value."""
+    value = os.environ.get("PLAY_STORE_MCP_ALLOW_WRITES", "")
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _env_read_only() -> bool:
-    """Return True if PLAY_STORE_MCP_READ_ONLY is set to a truthy value."""
-    return os.environ.get("PLAY_STORE_MCP_READ_ONLY", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    """Return True if PLAY_STORE_MCP_READ_ONLY is set.
+
+    Anything but an explicit "no" counts: a typo in a protection must not
+    remove it.
+    """
+    value = os.environ.get("PLAY_STORE_MCP_READ_ONLY", "")
+    return value.strip().lower() not in {"", "0", "false", "no", "off"}
 
 
-# When True, all write/mutating tools are disabled. Initialized from the
-# environment at import time; may be overridden by the --read-only CLI flag.
-READ_ONLY: bool = _env_read_only()
+# When True, all write/mutating tools are disabled. This is the default: writes
+# need PLAY_STORE_MCP_ALLOW_WRITES or --allow-writes, and a read-only setting
+# wins over both. Initialized at import time; main() applies the CLI flags.
+READ_ONLY: bool = _env_read_only() or not _env_allow_writes()
 
 READ_ONLY_ERROR = (
-    "Server is running in read-only mode; write operations are disabled. "
-    "Unset PLAY_STORE_MCP_READ_ONLY (or omit --read-only) to enable writes."
+    "Server is running in read-only mode, which is the default; write operations are disabled. "
+    "Only the person who runs the server can enable them: set PLAY_STORE_MCP_ALLOW_WRITES=1 or "
+    "pass --allow-writes, and remove PLAY_STORE_MCP_READ_ONLY and --read-only if present."
 )
 
 
@@ -368,6 +379,44 @@ def _read_only_block(operation: str) -> dict[str, Any] | None:
         logger.warning("Blocked write operation in read-only mode", operation=operation)
         return {"error": f"{READ_ONLY_ERROR} (attempted: {operation})"}
     return None
+
+
+_confirmations = confirmation.Confirmations()
+
+
+def _confirm(
+    operation: str,
+    subject: dict[str, Any],
+    confirm_token: str | None,
+    preview: Callable[[], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """The preview or refusal to return, or None if the write may go ahead.
+
+    ``subject`` is everything the confirmation depends on: the arguments and,
+    where it matters, the current state.
+    """
+    if confirm_token is None:
+        return {
+            "confirmation_required": True,
+            "operation": operation,
+            "preview": preview(),
+            "confirm_token": _confirmations.issue(operation, subject),
+            "expires_in_seconds": confirmation.TOKEN_SECONDS,
+            "next_step": (
+                "Nothing has been changed. Show the preview to the user. Only if they agree, call "
+                "the tool again with the same arguments and this confirm_token."
+            ),
+        }
+    if _confirmations.redeem(confirm_token, operation, subject):
+        return None
+    logger.warning("Refused confirmation token", operation=operation)
+    return {
+        "error": (
+            "This confirm_token is not valid: it was used, has expired, or belongs to other "
+            "arguments or an older state. Nothing was changed. Call the tool without "
+            "confirm_token for a new preview."
+        )
+    }
 
 
 def _upload_result(payload: dict[str, Any], *, commit: bool) -> dict[str, Any]:
@@ -3576,6 +3625,9 @@ def update_listing(
 ) -> dict[str, Any]:
     """Update store listing for a specific language.
 
+    Fields that are not given keep their value. A language without a listing
+    gets a new one.
+
     Args:
         package_name: App package name
         language: Language code (e.g., en-US, es-ES, fr-FR)
@@ -3589,6 +3641,8 @@ def update_listing(
     """
     if blocked := _read_only_block("update_listing"):
         return blocked
+    if title is full_description is short_description is video is None:
+        return {"error": "Give at least one of title, full_description, short_description, video"}
     client = get_client_from_context()
 
     result = client.update_listing(
@@ -3616,6 +3670,130 @@ def list_all_listings(package_name: str) -> list[dict[str, Any]]:
 
     listings = client.list_all_listings(package_name)
     return [listing.model_dump() for listing in listings]
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def delete_listing(
+    package_name: str, language: str, confirm_token: str | None = None
+) -> dict[str, Any]:
+    """Delete the store listing of one language and commit. Two calls are needed.
+
+    The first call changes nothing: it returns the texts that would be lost and
+    a confirm_token. Show them to the user, and call again with the token only
+    if the user agrees. There is no undo.
+
+    Args:
+        package_name: App package name
+        language: Language code of the listing (e.g. en-US)
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("delete_listing"):
+        return blocked
+
+    def _delete() -> dict[str, Any]:
+        _validate_package_name(package_name)
+        _validate_language(language)
+        client = get_client_from_context()
+        listings = {
+            item.language: item.model_dump() for item in client.list_all_listings(package_name)
+        }
+        if language not in listings:
+            return {"error": f"There is no {language} listing. Languages: {', '.join(listings)}"}
+        listing = listings[language]
+        subject = {"package_name": package_name, "listing": listing}
+        pending = _confirm(
+            "delete_listing",
+            subject,
+            confirm_token,
+            lambda: {"package_name": package_name, "listing": listing},
+        )
+        if pending is not None:
+            return pending
+        client.delete_listing(package_name, language)
+        return {"success": True, "package_name": package_name, "deleted_language": language}
+
+    return _report_errors(_delete)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def delete_all_listings(package_name: str, confirm_token: str | None = None) -> dict[str, Any]:
+    """Delete the store listings of every language and commit. Two calls are needed.
+
+    The first call changes nothing: it returns the languages and titles that
+    would be lost and a confirm_token. Offer to save the texts first with
+    list_all_listings. Call again with the token only if the user agrees. There
+    is no undo.
+
+    Args:
+        package_name: App package name
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("delete_all_listings"):
+        return blocked
+
+    def _delete() -> dict[str, Any]:
+        _validate_package_name(package_name)
+        client = get_client_from_context()
+        listings = [item.model_dump() for item in client.list_all_listings(package_name)]
+        titles = {item["language"]: item["title"] for item in listings}
+        if not titles:
+            return {"error": "The app has no store listings"}
+        pending = _confirm(
+            "delete_all_listings",
+            {"package_name": package_name, "listings": listings},
+            confirm_token,
+            lambda: {"package_name": package_name, "languages": titles},
+        )
+        if pending is not None:
+            return pending
+        client.delete_all_listings(package_name)
+        return {"success": True, "package_name": package_name, "deleted_languages": list(titles)}
+
+    return _report_errors(_delete)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def update_app_details(
+    package_name: str,
+    contact_email: str | None = None,
+    contact_phone: str | None = None,
+    contact_website: str | None = None,
+    default_language: str | None = None,
+) -> dict[str, Any]:
+    """Change the public contact details or default language of an app and commit.
+
+    Fields that are not given keep their value.
+
+    Args:
+        package_name: App package name
+        contact_email: Support email shown on the store page
+        contact_phone: Support phone number ("" removes it)
+        contact_website: Website ("" removes it)
+        default_language: Default listing language (BCP-47, e.g. en-US)
+    """
+    if blocked := _read_only_block("update_app_details"):
+        return blocked
+
+    def _update() -> dict[str, Any]:
+        _validate_package_name(package_name)
+        given = {
+            "contactEmail": contact_email,
+            "contactPhone": contact_phone,
+            "contactWebsite": contact_website,
+            "defaultLanguage": default_language,
+        }
+        fields = {name: value for name, value in given.items() if value is not None}
+        if not fields:
+            return {
+                "error": "Give at least one of contact_email, contact_phone, contact_website, "
+                "default_language"
+            }
+        if default_language is not None:
+            _validate_language(default_language, "default_language")
+        details = get_client_from_context().update_app_details(package_name, fields)
+        return {"success": True, "package_name": package_name, "details": details}
+
+    return _report_errors(_update)
 
 
 # =============================================================================
@@ -4697,6 +4875,273 @@ def delete_all_images(package_name: str, language: str, image_type: str) -> dict
         image_type=image_type,
     )
     return result.model_dump()
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def create_track(package_name: str, track: str, form_factor: str = "DEFAULT") -> dict[str, Any]:
+    """Create a closed testing track and commit. Google supports no other type here.
+
+    Args:
+        package_name: App package name
+        track: Name of the new track. Wear and Automotive tracks need the prefix
+            "wear:" or "automotive:"
+        form_factor: DEFAULT, WEAR or AUTOMOTIVE
+    """
+    if blocked := _read_only_block("create_track"):
+        return blocked
+
+    def _create() -> dict[str, Any]:
+        client = get_client_from_context()
+        created = client.create_track(package_name, track, form_factor.upper())
+        return {
+            "success": True,
+            "package_name": package_name,
+            "track": created.get("track", track),
+        }
+
+    return _report_errors(_create)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def update_release_notes(
+    package_name: str, track: str, version_code: int, release_notes: dict[str, str]
+) -> dict[str, Any]:
+    """Change the "What's new" text of a release that is already on a track; commit.
+
+    Only the given languages change. Status, rollout and other releases stay.
+
+    Args:
+        package_name: App package name
+        track: Track of the release (e.g. production)
+        version_code: A version code of the release
+        release_notes: Text by language, e.g. {"en-US": "Bug fixes"}; at most
+            500 characters each
+
+    Returns:
+        All release notes of the release after the change
+    """
+    if blocked := _read_only_block("update_release_notes"):
+        return blocked
+
+    def _update() -> dict[str, Any]:
+        client = get_client_from_context()
+        notes = client.update_release_notes(package_name, track, version_code, release_notes)
+        return {
+            "success": True,
+            "package_name": package_name,
+            "track": track,
+            "version_code": version_code,
+            "release_notes": notes,
+        }
+
+    return _report_errors(_update)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def set_expansion_file_reference(
+    package_name: str,
+    version_code: int,
+    references_version: int,
+    expansion_file_type: str = "main",
+) -> dict[str, Any]:
+    """Make an APK reuse the expansion file (OBB) of another APK; commit.
+
+    Args:
+        package_name: App package name
+        version_code: APK to change
+        references_version: APK whose expansion file it should use
+        expansion_file_type: main or patch
+    """
+    if blocked := _read_only_block("set_expansion_file_reference"):
+        return blocked
+
+    def _set() -> dict[str, Any]:
+        client = get_client_from_context()
+        expansion_file = client.set_expansion_file_reference(
+            package_name, version_code, references_version, expansion_file_type
+        )
+        return {"success": True, "package_name": package_name, "expansion_file": expansion_file}
+
+    return _report_errors(_set)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def add_externally_hosted_apk(package_name: str, apk: dict[str, Any]) -> dict[str, Any]:
+    """Register an APK hosted outside Google Play; commit.
+
+    Only for organizations on managed Google Play whose app is restricted to the
+    organization. Google refuses it for any other app.
+
+    Args:
+        package_name: App package name
+        apk: ExternallyHostedApk resource with API field names: versionCode,
+            versionName, externallyHostedUrl (https), fileSize, fileSha1Base64,
+            fileSha256Base64, certificateBase64s, iconBase64, applicationLabel,
+            minimumSdk, usesPermissions, ...
+    """
+    if blocked := _read_only_block("add_externally_hosted_apk"):
+        return blocked
+
+    def _add() -> dict[str, Any]:
+        client = get_client_from_context()
+        added = client.add_externally_hosted_apk(package_name, apk).get("externallyHostedApk", {})
+        return {
+            "success": True,
+            "package_name": package_name,
+            "version_code": added.get("versionCode", apk.get("versionCode")),
+        }
+
+    return _report_errors(_add)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def batch_update_in_app_products(
+    package_name: str,
+    products: list[dict[str, Any]],
+    allow_missing: bool = False,
+    auto_convert_missing_prices: bool = False,
+) -> dict[str, Any]:
+    """Update up to 100 managed in-app products in one request (legacy catalog).
+
+    Each product replaces the stored one, so start from list_in_app_products.
+    For subscriptions use batch_update_subscriptions.
+
+    Args:
+        package_name: App package name
+        products: InAppProduct resources with API field names; each needs its sku
+        allow_missing: Create products that do not exist
+        auto_convert_missing_prices: Fill missing regional prices from the
+            default price
+    """
+    if blocked := _read_only_block("batch_update_in_app_products"):
+        return blocked
+
+    def _update() -> dict[str, Any]:
+        client = get_client_from_context()
+        updated = client.batch_update_in_app_products(
+            package_name, products, allow_missing, auto_convert_missing_prices
+        )
+        return {
+            "success": True,
+            "package_name": package_name,
+            "skus": [product.get("sku") for product in updated],
+        }
+
+    return _report_errors(_update)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def acknowledge_subscription_purchase(
+    package_name: str,
+    subscription_id: str,
+    purchase_token: str,
+    developer_payload: str | None = None,
+) -> dict[str, Any]:
+    """Acknowledge a subscription purchase.
+
+    Google refunds purchases that stay unacknowledged for three days. Acknowledge
+    only after the user has been given access.
+
+    Args:
+        package_name: App package name
+        subscription_id: Product ID of the purchased subscription
+        purchase_token: Purchase token from the app
+        developer_payload: Text to attach to the purchase
+    """
+    if blocked := _read_only_block("acknowledge_subscription_purchase"):
+        return blocked
+
+    def _acknowledge() -> dict[str, Any]:
+        client = get_client_from_context()
+        client.acknowledge_subscription_purchase(
+            package_name, subscription_id, purchase_token, developer_payload
+        )
+        return {"success": True, "package_name": package_name, "subscription_id": subscription_id}
+
+    return _report_errors(_acknowledge)
+
+
+_REFUND_PREFERENCES = ("APPROVE", "DECLINE", "NEUTRAL")
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def review_refund(
+    package_name: str,
+    order_id: str,
+    pending_refund_token: str,
+    refund_preference: str,
+    sample_content_provided: bool,
+    consumption_percentage: float | None = None,
+    usage_events: list[dict[str, Any]] | None = None,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Tell Google whether a pending refund should be granted. Two calls are needed.
+
+    This answers a refund review notification; it does not refund by itself
+    (refund_order does). The first call changes nothing and returns a preview
+    with a confirm_token. Call again with the token only if the user agrees.
+
+    Every value must be true: never estimate usage or invent events.
+
+    Args:
+        package_name: App package name
+        order_id: Order ID (GPA....)
+        pending_refund_token: Token from the pending refund review notification
+        refund_preference: APPROVE, DECLINE or NEUTRAL
+        sample_content_provided: Whether the buyer had a free sample, a trial or
+            information about the functionality before the purchase
+        consumption_percentage: How much of the purchase was used, 0 to 100
+        usage_events: ConsumptionUsageEvent resources with API field names, at
+            most 1000. They are data about a customer: send only what is needed
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("review_refund"):
+        return blocked
+
+    def _review() -> dict[str, Any]:
+        _validate_package_name(package_name)
+        _require_text(order_id=order_id, pending_refund_token=pending_refund_token)
+        preference = refund_preference.upper()
+        if preference not in _REFUND_PREFERENCES:
+            return {"error": f"refund_preference must be one of: {', '.join(_REFUND_PREFERENCES)}"}
+        review: dict[str, Any] = {
+            "pendingRefundToken": pending_refund_token,
+            "refundPreference": preference,
+            "sampleContentProvided": sample_content_provided,
+        }
+        if consumption_percentage is not None:
+            if not 0 <= consumption_percentage <= 100:
+                return {"error": "consumption_percentage must be between 0 and 100"}
+            review["consumptionPercentageMilliunits"] = round(consumption_percentage * 1000)
+        if usage_events:
+            if len(usage_events) > 1000:
+                return {"error": "usage_events can have at most 1000 items"}
+            review["consumptionUsageEvents"] = usage_events
+        client = get_client_from_context()
+
+        def _preview() -> dict[str, Any]:
+            return {
+                "package_name": package_name,
+                "order": client.get_order(package_name, order_id).model_dump(),
+                "refund_preference": preference,
+                "sample_content_provided": sample_content_provided,
+                "consumption_percentage": consumption_percentage,
+                "usage_event_count": len(usage_events or []),
+            }
+
+        subject = {"package_name": package_name, "order_id": order_id, "review": review}
+        pending = _confirm("review_refund", subject, confirm_token, _preview)
+        if pending is not None:
+            return pending
+        client.review_refund(package_name, order_id, review)
+        return {
+            "success": True,
+            "package_name": package_name,
+            "order_id": order_id,
+            "refund_preference": preference,
+        }
+
+    return _report_errors(_review)
 
 
 # =============================================================================
@@ -5812,10 +6257,17 @@ def main(argv: list[str] | None = None) -> None:
         help="Path to service account JSON key or JSON content (default: GOOGLE_PLAY_STORE_CREDENTIALS env var)",
     )
     parser.add_argument(
+        "--allow-writes",
+        action="store_true",
+        help="Enable tools that change data (or set PLAY_STORE_MCP_ALLOW_WRITES=1; default: off)",
+    )
+    parser.add_argument(
         "--read-only",
         action="store_true",
-        default=_env_read_only(),
-        help="Disable all write operations (or set PLAY_STORE_MCP_READ_ONLY=1)",
+        help=(
+            "Keep write operations disabled even if they are allowed elsewhere "
+            "(or set PLAY_STORE_MCP_READ_ONLY=1)"
+        ),
     )
     parser.add_argument(
         "--auth-token",
@@ -5845,7 +6297,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.allow_unauthenticated:
         os.environ["PLAY_STORE_MCP_ALLOW_UNAUTHENTICATED"] = "1"
 
-    set_read_only(args.read_only)
+    writes_allowed = args.allow_writes or _env_allow_writes()
+    set_read_only(args.read_only or _env_read_only() or not writes_allowed)
 
     logger.info(
         "Starting Play Store MCP Server",

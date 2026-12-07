@@ -465,7 +465,7 @@ class TestStoreListings:
             "fullDescription": "Old description",
             "shortDescription": "Old short",
         }
-        mock_edits.listings.return_value.update.return_value.execute.return_value = {}
+        mock_edits.listings.return_value.patch.return_value.execute.return_value = {}
         mock_edits.commit.return_value.execute.return_value = {}
 
         result = client.update_listing(

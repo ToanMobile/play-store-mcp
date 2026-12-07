@@ -192,18 +192,28 @@ export PLAY_STORE_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"  # required off-loopb
 play-store-mcp --transport streamable-http --host 0.0.0.0 --port 8000
 ```
 
-### Read-Only Mode
+### Read-Only by Default
 
-To point the server at a live Play Console without any risk of mutating it, run
-in read-only mode. All write tools (deploy, promote, halt, rollout, reply to
-reviews, listing/tester updates) return an error instead of calling the API;
-read tools are unaffected.
+The server only reads until you allow writes. Every write tool (deploy, promote,
+halt, rollout, replies, listings, catalog, refunds, ...) otherwise returns an error
+without calling the API.
 
 ```bash
-play-store-mcp --read-only
+play-store-mcp --allow-writes
 # or
-export PLAY_STORE_MCP_READ_ONLY=1
+export PLAY_STORE_MCP_ALLOW_WRITES=1
 ```
+
+`--read-only` and `PLAY_STORE_MCP_READ_ONLY=1` always win, so a shared
+configuration can forbid writes whatever else is set. For
+`PLAY_STORE_MCP_READ_ONLY`, every value except empty, `0`, `false`, `no` and `off`
+counts as on.
+
+`delete_listing`, `delete_all_listings` and `review_refund` also need two calls: the
+first returns a preview and a `confirm_token` and changes nothing, the second writes.
+A token works once, for 10 minutes, for the same arguments and an unchanged listing.
+This makes the model show you the effect first. It is not a security boundary, since a
+model could make both calls by itself: keep approving write tools in your client.
 
 ### Code Mode (Experimental, enabled by default)
 
@@ -219,7 +229,7 @@ there is no CLI flag):
 export CODE_MODE=0
 ```
 
-Under code mode one `execute` call can invoke up to 50 tool calls (including mutations) behind a single approval. Read-only enforcement still applies inside the sandbox, so pair it with `--read-only` / `PLAY_STORE_MCP_READ_ONLY=1` unless you need writes.
+Under code mode one `execute` call can invoke up to 50 tool calls (including mutations) behind a single approval. Read-only enforcement still applies inside the sandbox, so do not combine it with `--allow-writes` unless you need writes.
 
 ### Checking Your Setup
 
@@ -306,7 +316,11 @@ Add to `.kiro/settings/mcp.json`:
 | `get_releases` | Get release status for all tracks |
 | `halt_release` | Halt a staged rollout |
 | `update_rollout` | Update rollout percentage for a staged release |
+| `update_release_notes` | Change the "What's new" text of a release already on a track; other languages and releases stay |
+| `create_track` | Create a closed testing track (phone, Wear or Automotive) |
+| `add_externally_hosted_apk` | Register a self-hosted APK (managed Google Play organizations only) |
 | `get_app_details` | Get app metadata (title, description, etc.) |
+| `update_app_details` | Change the contact email, phone, website or default language |
 | `list_track_releases` | A track's releases with lifecycle state (DRAFT … PUBLISHED), no edit needed |
 | `get_country_availability` | Countries/regions a track is available in |
 
@@ -315,7 +329,9 @@ Add to `.kiro/settings/mcp.json`:
 | Tool | Description |
 | --- | --- |
 | `get_listing` | Get store listing for a specific language |
-| `update_listing` | Update store listing (title, descriptions, video) |
+| `update_listing` | Update store listing (title, descriptions, video); fields not given are kept |
+| `delete_listing` | Delete one language's listing (two-step confirmation) |
+| `delete_all_listings` | Delete the listings of all languages (two-step confirmation) |
 | `list_all_listings` | List all store listings for all languages |
 
 ### Review Tools
@@ -338,6 +354,7 @@ Add to `.kiro/settings/mcp.json`:
 | `list_subscriptions` | List subscription products (regional prices summarized; `include_regional_prices=True` for all) |
 | `convert_region_prices` | Convert one price into Play's local price for every region (calculation only) |
 | `get_subscription_status` | Check subscription purchase status |
+| `acknowledge_subscription_purchase` | Acknowledge a subscription purchase |
 | `list_voided_purchases` | List voided purchases |
 
 ### In-App Products Tools
@@ -346,6 +363,7 @@ Add to `.kiro/settings/mcp.json`:
 | --- | --- |
 | `list_in_app_products` | List all in-app products for an app |
 | `get_in_app_product` | Get details of a specific in-app product |
+| `batch_update_in_app_products` | Update or create up to 100 managed products at once |
 
 ### Testers Management Tools
 
@@ -359,12 +377,14 @@ Add to `.kiro/settings/mcp.json`:
 | Tool | Description |
 | --- | --- |
 | `get_order` | Get detailed order/transaction information |
+| `review_refund` | Answer a pending refund review with APPROVE, DECLINE or NEUTRAL (two-step confirmation) |
 
 ### Expansion Files Tools
 
 | Tool | Description |
 | --- | --- |
 | `get_expansion_file` | Get APK expansion file information |
+| `set_expansion_file_reference` | Make an APK reuse another APK's expansion file |
 
 ### Validation Tools
 
@@ -505,7 +525,8 @@ partial set of files.
 | `PLAY_STORE_MCP_ADMIN_TOKEN` | Require `Authorization: Bearer <token>` on the `/credentials` endpoint (for deployments behind a reverse proxy) | No |
 | `PLAY_STORE_MCP_AUTH_TOKEN` | Require `Authorization: Bearer <token>` on every HTTP request (MCP endpoint included; only `/health` is exempt). `/credentials` checks `PLAY_STORE_MCP_ADMIN_TOKEN` if set, otherwise this token — a loopback peer alone is not trusted when a token exists. Also `--auth-token` | **Required** for network transports on a non-loopback host |
 | `PLAY_STORE_MCP_ALLOW_UNAUTHENTICATED` | Set to `1` to allow a non-loopback bind without `PLAY_STORE_MCP_AUTH_TOKEN` (only behind an authenticating proxy). Also `--allow-unauthenticated` | No |
-| `PLAY_STORE_MCP_READ_ONLY` | Disable all write operations (deploy, promote, rollout, reply, listing/tester updates) | No (default: off) |
+| `PLAY_STORE_MCP_ALLOW_WRITES` | `1` enables the tools that change data (CLI: `--allow-writes`) | No (default: off) |
+| `PLAY_STORE_MCP_READ_ONLY` | Keeps writes disabled whatever else is set (CLI: `--read-only`) | No |
 | `PLAY_STORE_MCP_UPLOAD_DIR` | Directory upload tools may read files from (APK/AAB/images/mapping/expansion). **Required for uploads over an HTTP transport** — otherwise a remote caller could make the server read and send any local file; unset under `stdio` means unrestricted | No for `stdio`; required for uploads over HTTP |
 | `PLAY_STORE_MCP_BIGQUERY_MAX_BYTES_BILLED` | Server-side ceiling for `bigquery_execute_query`'s `max_bytes_billed` (the per-call value is caller-controlled) | No (default: 10000000000 = 10 GB) |
 | `PLAY_STORE_MCP_HTTP_TIMEOUT` | Socket read timeout, in seconds, for ordinary Play API calls | No (default: 120) |

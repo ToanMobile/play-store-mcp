@@ -22,6 +22,9 @@ if TYPE_CHECKING:
 # via server._build_transforms() with their own monkeypatched CODE_MODE and
 # are unaffected by this default.
 os.environ.setdefault("CODE_MODE", "0")
+# The server is read-only unless writes are allowed, also fixed at import time.
+# Most tests of write tools run the tools themselves, so allow writes here.
+os.environ.setdefault("PLAY_STORE_MCP_ALLOW_WRITES", "1")
 
 import pytest
 

@@ -25,7 +25,8 @@ import play_store_mcp.server as server
         ("false", False),
         ("no", False),
         ("", False),
-        ("maybe", False),
+        ("off", False),
+        ("maybe", True),  # a typo in a protection must not remove it
     ],
 )
 def test_env_read_only_parsing(monkeypatch, value, expected):
@@ -527,6 +528,42 @@ WRITE_TOOLS = [
             "issue_id": "c07d6e046632025ecd72f628ee1bf2ce",
         },
     ),
+    ("update_app_details", {"package_name": "com.example.app", "contact_phone": ""}),
+    ("delete_listing", {"package_name": "com.example.app", "language": "vi"}),
+    ("delete_all_listings", {"package_name": "com.example.app", "confirm_token": "t"}),
+    ("create_track", {"package_name": "com.example.app", "track": "qa-team"}),
+    (
+        "update_release_notes",
+        {
+            "package_name": "com.example.app",
+            "track": "production",
+            "version_code": 1,
+            "release_notes": {"vi": "x"},
+        },
+    ),
+    (
+        "set_expansion_file_reference",
+        {"package_name": "com.example.app", "version_code": 2, "references_version": 1},
+    ),
+    ("add_externally_hosted_apk", {"package_name": "com.example.app", "apk": {}}),
+    (
+        "batch_update_in_app_products",
+        {"package_name": "com.example.app", "products": [{"sku": "sku1"}]},
+    ),
+    (
+        "acknowledge_subscription_purchase",
+        {"package_name": "com.example.app", "subscription_id": "s", "purchase_token": "tok"},
+    ),
+    (
+        "review_refund",
+        {
+            "package_name": "com.example.app",
+            "order_id": "GPA.1",
+            "pending_refund_token": "t",
+            "refund_preference": "DECLINE",
+            "sample_content_provided": False,
+        },
+    ),
 ]
 
 
@@ -581,14 +618,15 @@ def test_main_defaults_to_env_read_only(monkeypatch):
     assert server.READ_ONLY is True
 
 
-def test_main_not_read_only_by_default(monkeypatch):
+def test_main_read_only_by_default(monkeypatch):
     monkeypatch.delenv("PLAY_STORE_MCP_READ_ONLY", raising=False)
-    monkeypatch.setattr(server, "READ_ONLY", True)  # ensure main() actively clears it
+    monkeypatch.delenv("PLAY_STORE_MCP_ALLOW_WRITES", raising=False)
+    monkeypatch.setattr(server, "READ_ONLY", False)  # ensure main() actively sets it
     monkeypatch.setattr(server.mcp, "run", MagicMock())
 
     server.main([])
 
-    assert server.READ_ONLY is False
+    assert server.READ_ONLY is True
 
 
 async def test_every_tool_declares_read_or_write_annotations() -> None:
