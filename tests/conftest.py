@@ -50,6 +50,15 @@ def _no_http_mode_leak(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_admob_sign_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep every test away from the developer's own AdMob token file."""
+    monkeypatch.delenv("PLAY_STORE_MCP_ADMOB_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
+
+
+@pytest.fixture(autouse=True)
 def _no_backoff_sleep() -> Generator[None, None, None]:
     """Neutralize retry backoff sleeps so retry paths run instantly in tests."""
     with patch("play_store_mcp.client.time.sleep"):

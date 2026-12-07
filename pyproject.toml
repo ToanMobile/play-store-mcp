@@ -47,6 +47,9 @@ dependencies = [
     # secure floor so the CVE-2026-32597 fix ships in published metadata,
     # not just in this repo's lockfile/uv resolution.
     "pyjwt[crypto]>=2.12.0",
+    # AdMob accepts only a user's OAuth consent; this runs the sign-in
+    # (`play-store-mcp admob-login`).
+    "google-auth-oauthlib>=1.2.0",
 ]
 
 [project.optional-dependencies]
@@ -182,6 +185,9 @@ module = [
     "google.oauth2.*",
     "google.auth.*",
     "google_auth_httplib2.*",
+    "google_auth_oauthlib.*",
+    "oauthlib.*",
+    "requests.*",
     "httplib2.*",
     "mcp.*",
 ]

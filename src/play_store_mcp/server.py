@@ -28,8 +28,18 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from play_store_mcp import api_get, aso, confirmation, doctor, failure_log, guides, public_store
+from play_store_mcp import (
+    admob_auth,
+    api_get,
+    aso,
+    confirmation,
+    doctor,
+    failure_log,
+    guides,
+    public_store,
+)
 from play_store_mcp._version import __version__
+from play_store_mcp.admob_client import AdmobClient
 from play_store_mcp.analytics_client import AnalyticsDataClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
@@ -247,6 +257,26 @@ def get_gcs_reports_client_from_context() -> GcsReportsClient:
     return gcs_client
 
 
+def get_admob_client_from_context() -> AdmobClient:
+    """Resolve the AdmobClient, which uses the operator's own AdMob sign-in.
+
+    A request with its own credentials is another tenant's: it must not read the
+    operator's earnings, and its service account cannot use the AdMob API.
+    """
+    if _credentials_from_request_headers() is not None:
+        raise PlayStoreClientError(
+            "AdMob tools are not available to requests that carry their own credentials"
+        )
+
+    admob_client: AdmobClient | None = _shared_state.get("admob_client")
+    if admob_client is not None:
+        return admob_client
+
+    admob_client = AdmobClient()
+    _shared_state["admob_client"] = admob_client
+    return admob_client
+
+
 class AppState(TypedDict):
     """Shared state threaded through the FastMCP lifespan context.
 
@@ -264,6 +294,7 @@ class AppState(TypedDict):
     bigquery_client: BigQueryClient | None
     analytics_client: AnalyticsDataClient | None
     gcs_reports_client: GcsReportsClient | None
+    admob_client: AdmobClient | None
 
 
 # Shared fallback client, used when a request carries no per-request
@@ -278,6 +309,7 @@ _shared_state: AppState = {
     "bigquery_client": None,
     "analytics_client": None,
     "gcs_reports_client": None,
+    "admob_client": None,
 }
 
 # Recommended minimum length for PLAY_STORE_MCP_ADMIN_TOKEN, below which
@@ -513,6 +545,7 @@ def server_config() -> str:
             "code_mode": _code_mode_enabled(),
             "server_credentials_configured": credentials,
             "bulk_reports_bucket_configured": bool(os.environ.get(BUCKET_ENV, "").strip()),
+            "admob_configured": admob_auth.is_configured(),
             "default_package_configured": configured_package() is not None,
             "failure_log_enabled": failure_log.enabled(),
             "public_store_enabled": public_store.enabled(),
@@ -5552,12 +5585,106 @@ def analytics_run_realtime_report(
 
 
 # =============================================================================
+# AdMob (read-only, authorized by `play-store-mcp admob-login`)
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def admob_list_accounts() -> dict[str, Any]:
+    """List the AdMob accounts of the signed-in user, with currency and time zone.
+
+    AdMob does not use the Play service account. The operator signs in once with
+    `play-store-mcp admob-login`.
+    """
+    return _report_errors(lambda: get_admob_client_from_context().list_accounts())
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def admob_list_resources(
+    kind: str,
+    account_id: str | None = None,
+    parent_id: str | None = None,
+    max_results: int = 100,
+) -> dict[str, Any]:
+    """List AdMob apps, ad units or mediation setup.
+
+    Args:
+        kind: "apps", "ad_units", "ad_sources", "mediation_groups", "adapters"
+            (of one ad source) or "ad_unit_mappings" (of one ad unit)
+        account_id: Publisher id like "pub-1234567890123456"; not needed if the user
+            has one account
+        parent_id: Only for "adapters" (the ad source id) and "ad_unit_mappings"
+            (the ad unit id, "ca-app-pub-.../123")
+        max_results: 1-1000 (default 100); `truncated` says if there are more
+    """
+    return _report_errors(
+        lambda: get_admob_client_from_context().list_resources(
+            kind, account_id, parent_id, max_results
+        )
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def admob_report(
+    report: str = "network",
+    dimensions: list[str] | None = None,
+    metrics: list[str] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    filters: dict[str, list[str]] | None = None,
+    sort_by: str | None = None,
+    currency: str | None = None,
+    max_rows: int = 100,
+    account_id: str | None = None,
+) -> dict[str, Any]:
+    """Get ad revenue and performance from AdMob. Earnings are estimates.
+
+    Money is in units of `currency`, not micros. Rates go from 0 to 1. A metric
+    without a value is null, not 0.
+
+    Args:
+        report: "network" (AdMob Network), "mediation" (all ad sources) or "campaign"
+            (your own ad campaigns, at most 30 days; no filters, sort_by or currency)
+        dimensions: Rows are grouped by these. At most one of DATE, WEEK, MONTH; also APP,
+            AD_UNIT, COUNTRY, FORMAT, PLATFORM, APP_VERSION_NAME, and for mediation
+            AD_SOURCE, MEDIATION_GROUP. Default ["DATE"]; [] gives one total row.
+        metrics: Such as ESTIMATED_EARNINGS, IMPRESSIONS, CLICKS, AD_REQUESTS,
+            MATCH_RATE, SHOW_RATE and IMPRESSION_RPM (network), OBSERVED_ECPM
+            (mediation). An unknown name is answered with the full list.
+        start_date: First day, YYYY-MM-DD (default: 6 days before end_date)
+        end_date: Last day, YYYY-MM-DD, inclusive (default: yesterday)
+        filters: Dimension to allowed values, e.g. {"COUNTRY": ["US", "VN"]}. APP and
+            AD_UNIT take AdMob ids (`admob_list_resources`), not package names.
+        sort_by: A dimension or metric of this report; "-" in front sorts descending.
+            Default: by time, else the largest first metric first.
+        currency: Such as "USD" (default: the account's currency)
+        max_rows: 1-10000 (default 100); `truncated` says if there are more
+        account_id: Publisher id like "pub-1234567890123456"; not needed if the user
+            has one account
+    """
+    return _report_errors(
+        lambda: get_admob_client_from_context().report(
+            report,
+            dimensions,
+            metrics,
+            start_date,
+            end_date,
+            filters,
+            sort_by,
+            currency,
+            max_rows,
+            account_id,
+        )
+    )
+
+
+# =============================================================================
 # Play bulk reports (Cloud Storage bucket pubsite_prod_rev_<id>, read-only)
 # =============================================================================
 
 
 def _report_errors(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    """Run a bulk-report call; setup, permission and input problems come back
+    """Run a bulk-report or AdMob call; setup, permission and input problems come back
     as {"error": ...} with the actionable message, not as a tool failure."""
     try:
         return call()
@@ -6230,13 +6357,18 @@ def _run_http(transport: str, host: str, port: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run the Play Store MCP Server, or ``doctor`` if that is the first argument."""
+    """Run the Play Store MCP Server, or the command named by the first argument."""
     arguments = sys.argv[1:] if argv is None else argv
     if arguments[:1] == ["doctor"]:
         raise SystemExit(doctor.main(arguments[1:]))
+    if arguments[:1] == ["admob-login"]:
+        raise SystemExit(admob_auth.main(arguments[1:]))
     parser = argparse.ArgumentParser(
         description="Play Store MCP Server",
-        epilog="Run 'play-store-mcp doctor' to check credentials and API access.",
+        epilog=(
+            "Run 'play-store-mcp doctor' to check credentials and API access, and "
+            "'play-store-mcp admob-login' to sign in to AdMob."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"play-store-mcp {__version__}")
     parser.add_argument(

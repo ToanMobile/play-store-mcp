@@ -90,6 +90,15 @@ open **Download reports**, choose **Copy Cloud Storage URI** and set it:
 export PLAY_STORE_GCS_BUCKET=pubsite_prod_rev_...
 ```
 
+### 5. Sign In to AdMob (optional)
+
+Ad revenue needs a sign-in of its own, because the AdMob API does not use the service account.
+Create an OAuth client of type **Desktop app** (the README's AdMob section has the steps), then:
+
+```bash
+play-store-mcp admob-login /path/to/client.json
+```
+
 ## Verify Setup
 
 ```bash
@@ -97,7 +106,7 @@ play-store-mcp doctor --package com.your.actual.app
 ```
 
 With the macOS binary or the Claude Desktop bundle there may be no `play-store-mcp` command:
-run the binary that you built instead. Set the variables above in that terminal first, because
+run the binary that you built instead, for `admob-login` too. Set the variables above in that terminal first, because
 it does not see what you entered in Claude Desktop.
 
 ```bash

@@ -94,6 +94,16 @@ changes are not mirrored to Play Console.
 | `analytics_run_report` | Run a GA4 aggregated report (e.g. event counts by `eventName` over a date range) |
 | `analytics_run_realtime_report` | Run a GA4 realtime report (active users/events in roughly the last 30 minutes) |
 
+## AdMob Tools
+
+Read-only. They need `play-store-mcp admob-login` once, not the service account.
+
+| Tool | Description |
+|---|---|
+| `admob_list_accounts` | List the signed-in user's AdMob accounts, with currency and time zone |
+| `admob_list_resources` | List apps, ad units, ad sources, mediation groups, adapters or ad unit mappings |
+| `admob_report` | Network, mediation or campaign report: estimated earnings, impressions, eCPM, rates |
+
 ## Subscription Tools
 
 | Tool | Description |

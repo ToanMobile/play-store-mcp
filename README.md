@@ -252,8 +252,8 @@ play-store-mcp doctor --package com.example.app
 ```
 
 Checks the service account, the Reporting and Publisher APIs and, if
-`PLAY_STORE_GCS_BUCKET` or `--bucket` is set, the bulk reports bucket. It only
-reads, prints what to fix, and exits with 1 if a check failed (`--json` for
+`PLAY_STORE_GCS_BUCKET` or `--bucket` is set, the bulk reports bucket, and AdMob
+after `admob-login`. It only reads, prints what to fix, and exits with 1 if a check failed (`--json` for
 scripts).
 
 ### Prompts and Resources
@@ -505,6 +505,30 @@ guessed. Downloads are capped at 100 MB per file and 256 MB per call
 (downloaded plus decompressed); earnings/sales are never totalled from a
 partial set of files.
 
+### AdMob (read-only)
+
+| Tool | Description |
+| --- | --- |
+| `admob_list_accounts` | The signed-in user's AdMob accounts, with currency and time zone |
+| `admob_list_resources` | Apps, ad units, ad sources, mediation groups, adapters of an ad source, mappings of an ad unit |
+| `admob_report` | Estimated earnings, impressions, eCPM, match and show rate: `network`, `mediation` or `campaign` report, by day, app, ad unit, country and more |
+
+The AdMob API works with a Google user's consent, not with the Play service
+account, so it needs a sign-in of its own, once:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable the **AdMob API**.
+2. Configure the OAuth consent screen. With the publishing status *Testing*, add
+   yourself as a test user; Google then ends each sign-in after 7 days. Publish
+   the app to avoid that.
+3. Under **Clients**, create an OAuth client of type **Desktop app** and download its JSON file.
+4. Run `play-store-mcp admob-login /path/to/client.json` and sign in with the
+   Google account that can open your AdMob account. Then check it with `play-store-mcp doctor`.
+
+The sign-in allows reading only. It is stored in
+`~/.config/play-store-mcp/admob-token.json`, readable by your user only. To undo
+it, delete that file and remove the app in your Google Account's third-party
+connections. Requests that bring their own credentials cannot use these tools.
+
 ## 📋 Google Cloud Setup
 
 ### 1. Create a Service Account
@@ -547,6 +571,7 @@ partial set of files.
 | `PLAY_STORE_MCP_UPLOAD_TIMEOUT` | Socket read timeout, in seconds, for artifact uploads (APK, AAB, mapping, expansion, internal app sharing). Play can take many minutes to answer a large upload; when the client gives up first the real HTTP status is lost and the failure looks like a network fault | No (default: 1200) |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (path-traversal / arbitrary-write protection). Downloads are always confined; defaults to the working directory when unset | No (defaults to cwd); **recommended** for network/hosted deployments — the server warns if unset |
 | `PLAY_STORE_GCS_BUCKET` | Play bulk-reports bucket (`gs://pubsite_prod_rev_…`, from Play Console "Copy Cloud Storage URI") for the bulk report tools | Only for the bulk report tools |
+| `PLAY_STORE_MCP_ADMOB_TOKEN_FILE` | Where `admob-login` stores the [AdMob](#admob-read-only) sign-in | No (default: `~/.config/play-store-mcp/admob-token.json`) |
 | `PLAY_STORE_MCP_DEFAULT_PACKAGE` | App used when a **read** tool is called without `package_name`. Write tools always need it, and requests with their own credentials never use the default | No |
 | `PLAY_STORE_MCP_PUBLIC_STORE` | `1` turns on the tools that read [public Play Store pages](#public-play-store-pages-opt-in-read-only) (default: off) | No |
 | `PLAY_STORE_MCP_CHANGES_IN_REVIEW` | What a commit does when the app has changes in review: `cancel` cancels that review and submits everything (Google's default), `error` refuses the commit. An unknown value counts as `error` | No |

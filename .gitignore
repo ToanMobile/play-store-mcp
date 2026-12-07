@@ -98,6 +98,8 @@ Thumbs.db
 *-service-account.json
 service-account*.json
 credentials*.json
+client_secret*.json
+admob-token*.json
 !pyproject.toml
 
 # Local development

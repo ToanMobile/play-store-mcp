@@ -1,6 +1,6 @@
 """``play-store-mcp doctor``: check credentials and access to each API.
 
-Sends only GET requests. Prints the service account's e-mail address, which is
+Sends only GET requests, plus the token requests that authorize them. Prints the service account's e-mail address, which is
 what has to be invited in Play Console, and never any key material.
 """
 
@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from play_store_mcp import admob_auth
+from play_store_mcp.admob_client import AdmobClient
 from play_store_mcp.client import _NETWORK_ERRORS, SCOPES, PlayStoreClient, PlayStoreClientError
 from play_store_mcp.credentials import load_service_account_credentials
 from play_store_mcp.default_package import DEFAULT_PACKAGE_ENV, configured_package
@@ -92,8 +94,24 @@ def _check_bucket(bucket: str | None) -> Result:
     return OK, "readable" + (f"; no access to {', '.join(blocked)}" if blocked else "")
 
 
+def _check_admob() -> Result:
+    if not admob_auth.is_configured():
+        return SKIP, f"optional; run '{admob_auth.LOGIN_COMMAND}' for ad revenue"
+    ids = [str(a.get("publisherId")) for a in AdmobClient().list_accounts()["accounts"]]
+    if not ids:
+        return FAIL, "the signed-in Google account has no AdMob account; sign in with another one"
+    return OK, f"can read {_listed(ids)}"
+
+
+def _run(check: Callable[[], Result]) -> Result:
+    try:
+        return check()
+    except _ERRORS as e:
+        return FAIL, str(e) or type(e).__name__
+
+
 def run_checks(package: str | None, bucket: str | None) -> list[dict[str, str]]:
-    """Run every check; after a credentials failure the API checks are skipped."""
+    """Run every check; after a credentials failure the Play checks are skipped."""
     checks: list[tuple[str, Callable[[], Result]]] = [
         ("Credentials", _check_credentials),
         ("Reporting API (vitals)", lambda: _check_reporting(package)),
@@ -105,11 +123,10 @@ def run_checks(package: str | None, bucket: str | None) -> list[dict[str, str]]:
         if results and results[0]["status"] == FAIL:
             status, detail = SKIP, "needs working credentials"
         else:
-            try:
-                status, detail = check()
-            except _ERRORS as e:
-                status, detail = FAIL, str(e) or type(e).__name__
+            status, detail = _run(check)
         results.append({"check": name, "status": status, "detail": detail})
+    status, detail = _run(_check_admob)  # has its own sign-in
+    results.append({"check": "AdMob", "status": status, "detail": detail})
     return results
 
 

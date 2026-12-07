@@ -129,7 +129,8 @@ For multi-tenant deployments, clients can pass their own Google service account 
 
 Either header applies to every tool, across all five API clients — Publisher, Crashlytics,
 Vitals/Reporting, BigQuery and Analytics. A request that carries one never falls back to the
-server's own ambient credentials for some subset of tools.
+server's own ambient credentials for some subset of tools. The AdMob tools use the operator's own
+sign-in, so they refuse such a request.
 
 To encode your credentials:
 

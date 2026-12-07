@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `PLAY_STORE_MCP_ALLOW_WRITES=1` or `--allow-writes`. `PLAY_STORE_MCP_READ_ONLY`
 > and `--read-only` still win, and a value such as `enabled` now counts as on.
 
+### Added (fork) — AdMob
+- `admob_list_accounts`, `admob_list_resources` and `admob_report` read ad revenue,
+  inventory and mediation setup. Methods that change AdMob are not included.
+- `play-store-mcp admob-login CLIENT_FILE` signs in once with read access, because
+  the AdMob API does not use service accounts. `doctor` checks that sign-in.
+
 ### Added (fork) — Claude Desktop bundle
 - `packaging/mcpb/build.py` packs the macOS binary into a `.mcpb` bundle that asks
   for the key file and leaves writes off. The binary is checked against its

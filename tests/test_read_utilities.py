@@ -384,7 +384,7 @@ def test_doctor_passes(doctor, capsys):
     code, report = _run_doctor(capsys, "--package", PKG, "--bucket", "pubsite_prod_rev_1")
     assert code == 0
     assert report["ok"] is True
-    assert [c["status"] for c in report["checks"]] == ["ok"] * 4
+    assert [c["status"] for c in report["checks"]] == ["ok"] * 4 + ["skip"]
     assert "bot@p.iam.gserviceaccount.com" in report["checks"][0]["detail"]
     doctor.fakes["play"].get_reviews.assert_called_once_with(PKG, max_results=1)
 
@@ -393,7 +393,7 @@ def test_doctor_passes(doctor, capsys):
 def test_doctor_skips_what_is_not_configured(capsys):
     code, report = _run_doctor(capsys)
     assert code == 0
-    assert [c["status"] for c in report["checks"]] == ["ok", "ok", "skip", "skip"]
+    assert [c["status"] for c in report["checks"]] == ["ok", "ok", "skip", "skip", "skip"]
 
 
 def test_doctor_reports_each_failure_and_goes_on(doctor, capsys):
@@ -409,7 +409,7 @@ def test_doctor_reports_each_failure_and_goes_on(doctor, capsys):
     }
     code, report = _run_doctor(capsys, "--package", PKG, "--bucket", "b")
     assert code == 1
-    assert [c["status"] for c in report["checks"]] == ["ok", "fail", "fail", "fail"]
+    assert [c["status"] for c in report["checks"]] == ["ok", "fail", "fail", "fail", "skip"]
     assert "SERVICE_DISABLED" in report["checks"][1]["detail"]
     assert "HTTP 403 set the permission" in report["checks"][3]["detail"]
 
@@ -426,7 +426,7 @@ def test_doctor_without_credentials_skips_the_rest(monkeypatch, capsys):
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     code, report = _run_doctor(capsys)
     assert code == 1
-    assert [c["status"] for c in report["checks"]] == ["fail", "skip", "skip", "skip"]
+    assert [c["status"] for c in report["checks"]] == ["fail"] + ["skip"] * 4
 
 
 @pytest.mark.parametrize(
