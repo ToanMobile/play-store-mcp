@@ -275,3 +275,14 @@ def test_loader_reports_missing_credentials_with_both_env_vars_named() -> None:
             scopes=["https://www.googleapis.com/auth/firebase"],
             api_label="Test API",
         )
+
+
+@pytest.mark.parametrize("field", ["credentials_json", "credentials_path"])
+def test_key_pasted_where_a_path_belongs_is_not_in_the_error(field: str) -> None:
+    from play_store_mcp.credentials import load_service_account_credentials
+
+    values = {"credentials_json": None, "credentials_path": None}
+    values[field] = 'key={"private_key": "' + "KEY-BODY" * 5000 + '"}'
+    with pytest.raises(PlayStoreClientError, match="No valid credentials") as caught:
+        load_service_account_credentials(**values, scopes=[], api_label="X")
+    assert "KEY-BODY" not in str(caught.value)

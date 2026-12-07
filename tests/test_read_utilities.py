@@ -401,6 +401,7 @@ def test_doctor_reports_each_failure_and_goes_on(doctor, capsys):
         "API not enabled [SERVICE_DISABLED]"
     )
     doctor.fakes["play"].get_reviews.side_effect = httplib2.ServerNotFoundError("no DNS")
+    doctor.fakes["play"].list_track_releases.side_effect = httplib2.ServerNotFoundError("no DNS")
     doctor.fakes["bucket"].check_access.return_value = {
         "ok": False,
         "directories": {"stats/": {"error": "HTTP 403"}},
@@ -493,6 +494,10 @@ def test_empty_text_is_an_error():
         ("Fast!!", "repeated punctuation"),
         ("Line one\nline two", "line break"),
         ("Fast reader\n", "line break"),
+        ("Top 1\ufe0f\u20e3 reader", "emoji or symbol"),
+        ("Fast\u203c\ufe0f", "emoji or symbol"),
+        ("Scan \u2192 PDF", "emoji or symbol"),
+        ("Save 50% + read 2 = 1 app", None),
     ],
 )
 def test_short_description_style(text, warning):
@@ -589,3 +594,42 @@ def test_doctor_sends_only_get_requests(monkeypatch, capsys):
     for transport in (vitals_http, play_http, bucket_http):
         assert transport.methods
         assert set(transport.methods) == {"GET"}
+
+
+@pytest.mark.parametrize(
+    "variable", ["GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_PLAY_STORE_CREDENTIALS"]
+)
+@pytest.mark.parametrize("prefix", ["", "key="])
+@pytest.mark.parametrize("length", [10, 5000])
+def test_doctor_never_prints_a_key_pasted_where_a_path_belongs(
+    monkeypatch, capsys, variable, prefix, length
+):
+    monkeypatch.delenv("GOOGLE_PLAY_STORE_CREDENTIALS", raising=False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv(variable, prefix + json.dumps({"private_key": "KEY-BODY" * length}))
+    with pytest.raises(SystemExit) as stopped:
+        server.main(["doctor"])
+    captured = capsys.readouterr()
+    assert stopped.value.code == 1
+    assert "[FAIL] Credentials" in captured.out
+    assert "KEY-BODY" not in captured.out + captured.err
+
+
+def test_doctor_accepts_an_account_without_review_access(doctor, capsys):
+    play = doctor.fakes["play"]
+    play.get_reviews.side_effect = client_module.PlayStoreClientError("no permission")
+    code, report = _run_doctor(capsys, "--package", PKG)
+    assert code == 0
+    assert "can read releases" in report["checks"][2]["detail"]
+    assert "not its reviews: no permission" in report["checks"][2]["detail"]
+    play.list_track_releases.assert_called_once_with(PKG, "production")
+
+
+def test_doctor_fails_when_neither_reviews_nor_releases_are_readable(doctor, capsys):
+    play = doctor.fakes["play"]
+    play.get_reviews.side_effect = client_module.PlayStoreClientError("no reviews")
+    play.list_track_releases.side_effect = client_module.PlayStoreClientError("no releases")
+    code, report = _run_doctor(capsys, "--package", PKG)
+    assert code == 1
+    assert report["checks"][2]["status"] == "fail"
+    assert "no reviews" in report["checks"][2]["detail"]

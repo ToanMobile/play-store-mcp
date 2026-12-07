@@ -71,6 +71,18 @@ def _from_file(path: str, scopes: list[str], api_label: str) -> service_account.
     return _from_info(info, scopes, api_label)
 
 
+def _path_exists(path: str) -> bool:
+    """Whether ``path`` exists; False, never an error, for text that is no path.
+
+    A key pasted where a path belongs is too long for a file name, and the
+    OSError for that quotes the "file name": the whole private key.
+    """
+    try:
+        return Path(path).exists()
+    except (OSError, ValueError):
+        return False
+
+
 def load_service_account_credentials(
     *,
     credentials_json: str | dict[str, Any] | None,
@@ -105,10 +117,10 @@ def load_service_account_credentials(
                     f"({e.msg} at line {e.lineno} column {e.colno})."
                 ) from e
             return _from_info(info, scopes, api_label)
-        if Path(value).exists():
+        if _path_exists(value):
             return _from_file(value, scopes, api_label)
 
-    if credentials_path and Path(credentials_path).exists():
+    if credentials_path and _path_exists(credentials_path):
         return _from_file(credentials_path, scopes, api_label)
 
     raise PlayStoreClientError(f"No valid credentials found for {api_label}. {CREDENTIAL_ENV_HINT}")

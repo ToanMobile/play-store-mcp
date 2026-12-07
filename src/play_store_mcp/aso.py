@@ -105,12 +105,19 @@ def image_specs() -> dict[str, Any]:
 _REPEATED_PUNCTUATION_RE = re.compile(r"[!?*~$%^&+<>_\\-]{2,}|\.{4,}|…")
 
 
+# Emoji parts and symbols outside Unicode category So: keycap, emoji variation
+# selector, double punctuation emoji, arrows.
+_SYMBOL_RE = re.compile(r"[\u20e3\ufe0f\u203c\u2049\u2190-\u21ff]")
+
+
 def _style_warnings(short_description: str) -> list[str]:
     """Departures from Google's style rules for the short description."""
     warnings = []
     if short_description.splitlines() != [short_description]:
         warnings.append("short_description contains a line break")
-    if any(unicodedata.category(ch) == "So" for ch in short_description):
+    if any(unicodedata.category(ch) == "So" for ch in short_description) or _SYMBOL_RE.search(
+        short_description
+    ):
         warnings.append("short_description contains an emoji or symbol")
     if _REPEATED_PUNCTUATION_RE.search(short_description):
         warnings.append("short_description contains repeated punctuation")

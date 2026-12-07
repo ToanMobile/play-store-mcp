@@ -45,6 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `store_listing_audit`, `publish_screenshots`, `declare_data_safety`) and four
   static resources (`gplay://config`, `gplay://specs/…`).
 
+### Fixed (fork) — key disclosure
+- A service account key pasted into `GOOGLE_APPLICATION_CREDENTIALS` (which
+  takes a path) was printed in the startup log as part of a "File name too
+  long" error. It is now reported as missing credentials, without the value.
+
 ### Changed (fork) — robustness
 - A connection Google closed while idle no longer breaks every later call:
   all clients drop the dead connection, and repeat the request if it is

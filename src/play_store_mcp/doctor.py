@@ -64,7 +64,16 @@ def _listed(names: list[str]) -> str:
 def _check_publisher(package: str | None) -> Result:
     if not package:
         return SKIP, f"pass --package or set {DEFAULT_PACKAGE_ENV} to check an app"
-    PlayStoreClient().get_reviews(package, max_results=1)
+    client = PlayStoreClient()
+    try:
+        client.get_reviews(package, max_results=1)
+    except PlayStoreClientError as e:
+        # Reviews can be refused to an account that may use everything else.
+        try:
+            client.list_track_releases(package, "production")
+        except _ERRORS:
+            raise e from None
+        return OK, f"can read releases of {package}, but not its reviews: {e}"
     return OK, f"can read {package}"
 
 
