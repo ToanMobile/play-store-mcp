@@ -42,8 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked, which matters for subscriptions where product ids and package
   names can both contain "_"); "-" and "N/A" cells count as blank; per-day
   totals give snapshot columns their real value across all countries.
-- `check_reports_access` checks both listing and reading (objects.get) per
-  directory; a file replaced between listing and reading is read again.
+- `check_reports_access` reports ok only after an object was actually read
+  (objects.get), not merely listed; a file replaced between listing and
+  reading is looked up again and size-checked before it is read.
+- Subscriptions files whose names could belong to a sibling package are
+  flagged (`package_ambiguous`) and not counted by `get_report_freshness`.
+- `group_by` gives sum, unweighted mean and row count per group, so rates
+  are averaged rather than added; earnings `by_package` is ranked by
+  transaction count, never by comparing amounts across currencies.
+- Requests that bring their own credentials must pass `bucket=`; they never
+  fall back to the server's `PLAY_STORE_GCS_BUCKET`.
 - Parsing adapted from abd3lraouf-studios/google-play-console-mcp
   (Apache-2.0, notice in `LICENSES/`), modified to match the help page:
   earnings and sales are read from zip archives, earnings are filtered on

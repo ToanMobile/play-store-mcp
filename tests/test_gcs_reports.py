@@ -198,7 +198,13 @@ class FakeObjects:
 
     def get(self, **kw: Any) -> _Req:
         self.get_calls.append(kw)
-        return _Req(self.get_error or {"name": kw["object"]})
+        body = self.objects.get(kw["object"], b"")
+        meta = {
+            "name": kw["object"],
+            "size": self.sizes.get(kw["object"], str(len(body))),
+            "generation": "18",
+        }
+        return _Req(self.get_error or meta)
 
     def get_media(self, **kw: Any) -> _Req:
         self.media_calls.append(kw)
@@ -246,7 +252,9 @@ def test_month_forms(month: str):
     assert reports.normalize_month(month) == "202607"
 
 
-@pytest.mark.parametrize("month", ["2026-13", "2026-00", "26-07", "July", "2026-7", "1999-01"])
+@pytest.mark.parametrize(
+    "month", ["2026-13", "2026-00", "26-07", "July", "2026-7", "1999-01", "9999-12"]
+)
 def test_bad_months_rejected(month: str):
     with pytest.raises(reports.ReportError):
         reports.normalize_month(month)
@@ -371,9 +379,11 @@ def test_installs_summary_is_header_driven():
 def test_group_by_search_term_on_store_performance():
     out = reports.summarize_stats(STORE_TRAFFIC_CSV, source="sp", group_by="Search term")
     groups = {g["search_term"]: g for g in out["groups"]}
-    assert groups["pdf reader"]["store_listing_acquisitions"] == 50
-    assert groups["pdf reader"]["store_listing_visitors"] == 180
-    assert groups["(blank)"]["store_listing_acquisitions"] == 7
+    assert groups["pdf reader"]["store_listing_acquisitions"] == {"sum": 50, "mean": 25, "rows": 2}
+    assert groups["pdf reader"]["store_listing_visitors"]["sum"] == 180
+    # A rate is averaged per group, never summed into 55%.
+    assert groups["pdf reader"]["store_listing_conversion_rate"]["mean"] == 27.5
+    assert groups["(blank)"]["store_listing_acquisitions"]["sum"] == 7
     assert out["groups"][0]["search_term"] == "pdf reader"
     assert out["aggregates"]["store_listing_conversion_rate"]["max"] == 77.8
     assert out["group_count"] == 3
@@ -458,10 +468,26 @@ def test_client_uses_storage_v1_with_read_only_scope_only():
 
 def test_resolve_bucket_from_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv(gcs.BUCKET_ENV, f"gs://{BUCKET}")
-    assert gcs.GcsReportsClient.resolve_bucket(None) == BUCKET
-    assert gcs.GcsReportsClient.resolve_bucket("pubsite_prod_rev_9") == "pubsite_prod_rev_9"
+    client = gcs.GcsReportsClient(credentials_json={"type": "service_account"})
+    assert client.resolve_bucket(None) == BUCKET
+    assert client.resolve_bucket("pubsite_prod_rev_9") == "pubsite_prod_rev_9"
     with pytest.raises(gcs.GcsReportsError):
-        gcs.GcsReportsClient.resolve_bucket("other-bucket")
+        client.resolve_bucket("other-bucket")
+
+
+def test_per_request_credentials_never_use_the_operator_bucket(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(gcs.BUCKET_ENV, BUCKET)
+    tenant = {"type": "service_account", "client_email": "tenant@x"}
+    with patch(
+        "play_store_mcp.server.get_http_headers",
+        return_value={"x-google-credentials": json.dumps(tenant)},
+    ):
+        client = server.get_gcs_reports_client_from_context()
+    with pytest.raises(gcs.GcsReportsError, match="Pass bucket=") as err:
+        client.resolve_bucket(None)
+    assert BUCKET not in str(err.value)
+    assert client.resolve_bucket("pubsite_prod_rev_9") == "pubsite_prod_rev_9"
+    assert BUCKET not in json.dumps(client.check_access(None))
 
 
 def test_list_objects_paginates_and_caps():
@@ -594,6 +620,17 @@ def test_check_access_reports_list_without_read_permission():
     out = client.check_access(BUCKET)
     assert out["directories"]["stats/"]["readable"] is False
     assert "View app information" in out["directories"]["stats/"]["error"]
+    # Other directories list fine but are empty: that proves nothing.
+    assert out["ok"] is False
+    assert "Global" in out["hint"]
+
+
+def test_check_access_on_an_empty_bucket_is_not_ok_but_says_why():
+    client, _ = _client({})
+    out = client.check_access(BUCKET)
+    assert out["ok"] is False
+    assert "no report files yet" in out["note"]
+    assert "hint" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -876,7 +913,26 @@ def test_replaced_generation_is_read_again_without_the_pin():
     client, fake = _client({name: b"new"})
     fake.media_errors = [_http_error(404)]
     assert client.download(BUCKET, {"name": name, "size": "3", "generation": "17"}) == b"new"
-    assert [c.get("generation") for c in fake.media_calls] == ["17", None]
+    assert [c.get("generation") for c in fake.media_calls] == ["17", "18"]
+    assert fake.get_calls[-1]["fields"] == "size,generation"
+
+
+def test_replacement_file_is_size_checked_before_it_is_read(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(f"{GCS}.MAX_DOWNLOAD_BYTES", 10)
+    name = f"reviews/reviews_{PKG}_202607.csv"
+    client, fake = _client({name: b"x" * 50})
+    fake.media_errors = [_http_error(404)]
+    with pytest.raises(gcs.GcsReportsError, match="refusing objects over 10 bytes"):
+        client.download(BUCKET, {"name": name, "size": "3", "generation": "17"})
+    assert len(fake.media_calls) == 1  # only the failed pinned read
+
+
+def test_download_honours_the_remaining_call_budget():
+    name = f"reviews/reviews_{PKG}_202607.csv"
+    client, fake = _client({name: b"abcdef"})
+    with pytest.raises(gcs.GcsReportsError, match="refusing objects over 4 bytes"):
+        client.download(BUCKET, {"name": name, "size": "6"}, max_bytes=4)
+    assert fake.media_calls == []
 
 
 def test_object_read_404_does_not_blame_the_bucket_name():
@@ -954,3 +1010,117 @@ def test_report_tools_are_not_write_tools():
 
     writes = {t[0] if isinstance(t, tuple) else t for t in WRITE_TOOLS}
     assert writes.isdisjoint(REPORT_TOOLS)
+
+
+# ---------------------------------------------------------------------------
+# Verify round 3 findings
+# ---------------------------------------------------------------------------
+
+
+def test_freshness_does_not_count_sibling_package_subscriptions():
+    sibling = f"financial-stats/subscriptions/subscriptions_{PKG}_pro_gold_202607_country.csv"
+    client, _ = _client({sibling: b"x"})
+    subs = client.freshness(BUCKET, PKG, "2026-07")["reports"]["subscriptions"]
+    assert subs["objects"] == 0
+    assert subs["ambiguous_objects"] == 1
+    assert subs["last_updated"] is None
+    assert subs["absent"] is None  # unknown, not "present" and not "absent"
+    out = client.stats_report(BUCKET, "subscriptions", PKG, "2026-07")
+    assert out["ambiguous_product_ids"] == ["pro_gold"]
+    assert "available_product_ids" not in out
+
+
+async def test_list_report_objects_explains_ambiguous_files(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(gcs.BUCKET_ENV, BUCKET)
+    sibling = f"financial-stats/subscriptions/subscriptions_{PKG}_pro_gold_202607_country.csv"
+    client, _ = _client({sibling: b"x"})
+    with patch.object(server, "get_gcs_reports_client_from_context", return_value=client):
+        async with Client(server.mcp) as mcp_client:
+            result = await mcp_client.call_tool(
+                "list_report_objects",
+                {"kind": "subscriptions", "month": "2026-07", "package_name": PKG},
+            )
+    data = result.structured_content
+    assert data["objects"][0]["package_ambiguous"] is True
+    assert "sibling app" in data["note"]
+
+
+def test_package_ranking_never_compares_currencies():
+    rows = [_earn("com.small.vnd", "Charge", "VND", "25000")]
+    rows += [_earn("com.big.usd", "Charge", "USD", "100")] * 3
+    text = "\n".join([EARNINGS_HEADER, *rows])
+    out = reports.summarize_financial(
+        "earnings", [("e.csv", text)], package_name=None, max_groups=1
+    )
+    assert list(out["by_package"]) == ["com.big.usd"]  # more transactions, not a bigger number
+    assert out["packages_truncated"] is True
+
+
+def test_far_future_month_is_a_clean_input_error():
+    client, _ = _client({})
+    with pytest.raises(gcs.GcsReportsError, match="Invalid month"):
+        client.stats_report(BUCKET, "installs", PKG, "9999-12")
+
+
+class _RecordingHttp:
+    """HttpMockSequence that also records each request URI."""
+
+    def __init__(self, responses: list[tuple[dict[str, str], bytes | str]]) -> None:
+        from googleapiclient.http import HttpMockSequence
+
+        self.uris: list[str] = []
+        self._seq = HttpMockSequence(responses)
+
+    def request(self, uri: str, *args: Any, **kwargs: Any) -> Any:
+        self.uris.append(uri)
+        return self._seq.request(uri, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._seq, name)
+
+
+def _real_storage_client(responses: list[tuple[dict[str, str], bytes | str]]):
+    from googleapiclient.discovery import build
+
+    http = _RecordingHttp(responses)
+    service = build("storage", "v1", http=http, cache_discovery=False, static_discovery=True)
+    client = gcs.GcsReportsClient(credentials_json={"type": "service_account"})
+    client._service = service
+    return client, http
+
+
+def test_client_calls_are_valid_for_the_real_storage_v1_surface():
+    # googleapiclient rejects any parameter the discovery document does not
+    # define with TypeError, so running the client's own calls through the
+    # real service checks every parameter it sends.
+    name = f"financial-stats/subscriptions/subscriptions_{PKG}_gold_202607_country.csv"
+    listing = {"items": [{"name": name, "size": "4", "generation": "17"}], "nextPageToken": "t"}
+    client, http = _real_storage_client(
+        [
+            ({"status": "200"}, json.dumps(listing)),
+            ({"status": "200"}, json.dumps({"items": []})),
+            ({"status": "404"}, json.dumps({"error": {"code": 404}})),
+            ({"status": "200"}, json.dumps({"size": "4", "generation": "18"})),
+            ({"status": "200"}, b"body"),
+            ({"status": "200"}, json.dumps({"items": [{"name": name}]})),
+            ({"status": "200"}, json.dumps({"name": name})),
+        ]
+    )
+    found, truncated = client.find_report_objects(BUCKET, "subscriptions", "2026-07", PKG)
+    assert [i["product_id"] for i in found] == ["gold"]
+    assert truncated is False
+    assert client.download(BUCKET, found[0]) == b"body"
+    client.list_objects(BUCKET, prefix="stats/", max_results=1)
+    client._run(
+        client._get_service().objects().get(bucket=BUCKET, object=name, fields="name"),
+        "probe",
+    )
+    first, second, pinned, meta, media, _, probe = http.uris
+    assert "matchGlob=" in first
+    assert "pageToken=t" in second
+    assert "generation=17" in pinned and "alt=media" in pinned
+    assert "fields=size%2Cgeneration" in meta
+    assert "generation=18" in media and "alt=media" in media
+    assert "fields=name" in probe
+    for uri in http.uris:
+        assert uri.startswith(f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o")

@@ -125,14 +125,26 @@ def _size(item: dict[str, Any]) -> int | None:
 
 
 def _missing(truncated: bool, what: str = "report") -> dict[str, Any]:
-    """No matching object: absent only if the listing was complete."""
+    """No matching object: absent only if the listing was conclusive."""
     if truncated:
         return {
             "absent": None,
             "listing_incomplete": True,
-            "note": f"The bucket listing did not finish, so whether this {what} exists is unknown.",
+            "note": (
+                f"The bucket listing did not finish, or only files that may belong to a "
+                f"sibling package were found, so whether this {what} exists is unknown."
+            ),
         }
     return {"absent": True, "note": f"No {what} object exists for this month."}
+
+
+def _check_size(bucket: str, name: str, raw_size: Any, cap: int) -> None:
+    size = _size({"size": raw_size})
+    if size is None or size > cap:
+        raise GcsReportsError(
+            f"gs://{bucket}/{name} is {raw_size!r} bytes; refusing objects over "
+            f"{cap} bytes (or of unknown size) in this call."
+        )
 
 
 def _stats_base(
@@ -147,9 +159,15 @@ def _stats_base(
         "available_dimensions": sorted({i["dimension"] for i in found if i.get("dimension")}),
         "expected": reports.expected_availability(kind, ym, today_utc()),
     }
-    products = sorted({i["product_id"] for i in found if i.get("product_id")})
+    products = sorted(
+        {i["product_id"] for i in found if i.get("product_id") and not i.get("package_ambiguous")}
+    )
+    ambiguous = sorted({i["product_id"] for i in found if i.get("package_ambiguous")})
     if products:
         base["available_product_ids"] = products
+    if ambiguous:
+        # Could also be a sibling app's file; checked against Package Name on read.
+        base["ambiguous_product_ids"] = ambiguous
     if fam.discontinued:
         base["discontinued"] = fam.discontinued
     return base
@@ -167,6 +185,8 @@ class GcsReportsClient:
         self,
         credentials_path: str | None = None,
         credentials_json: str | dict[str, Any] | None = None,
+        *,
+        allow_env_bucket: bool = True,
     ) -> None:
         self._credentials_path = credentials_path or os.environ.get(
             "GOOGLE_APPLICATION_CREDENTIALS"
@@ -174,6 +194,10 @@ class GcsReportsClient:
         self._credentials_json = credentials_json or os.environ.get("GOOGLE_PLAY_STORE_CREDENTIALS")
         self._service: Any = None
         self._http_lock = threading.Lock()
+        # A client built from a caller's per-request credentials must not
+        # fall back to the operator's bucket (its name carries the operator's
+        # developer account id).
+        self._allow_env_bucket = allow_env_bucket
         self._logger = logger.bind(component="GcsReportsClient")
 
     # --- plumbing -------------------------------------------------------------
@@ -208,9 +232,13 @@ class GcsReportsClient:
             self._logger.warning("Cloud Storage call failed", what=what, error=str(e))
             raise _describe(e, what, object_read=object_read) from e
 
-    @staticmethod
-    def resolve_bucket(bucket: str | None) -> str:
+    def resolve_bucket(self, bucket: str | None) -> str:
         """The bucket argument, else PLAY_STORE_GCS_BUCKET, validated."""
+        if not bucket and not self._allow_env_bucket:
+            raise GcsReportsError(
+                "Pass bucket= (gs://pubsite_prod_rev_...): requests with their own "
+                "credentials do not use the server's PLAY_STORE_GCS_BUCKET."
+            )
         try:
             return reports.normalize_bucket(bucket or os.environ.get(BUCKET_ENV))
         except reports.ReportError as e:
@@ -268,19 +296,18 @@ class GcsReportsClient:
             token = nxt
         return items, True
 
-    def download(self, bucket: str, item: dict[str, Any]) -> bytes:
-        """Bytes of one listed object (that exact generation), size-capped."""
+    def download(self, bucket: str, item: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+        """Bytes of one listed object (that exact generation), size-capped.
+
+        ``max_bytes`` lowers the cap (the caller's remaining budget).
+        """
+        cap = MAX_DOWNLOAD_BYTES if max_bytes is None else min(max_bytes, MAX_DOWNLOAD_BYTES)
         name = item.get("name")
         if not isinstance(name, str) or not reports.is_known_object(name):
             raise GcsReportsError(
                 f"Refusing to read {str(name)[:120]!r}: not a Play report object."
             )
-        size = _size(item)
-        if size is None or size > MAX_DOWNLOAD_BYTES:
-            raise GcsReportsError(
-                f"gs://{bucket}/{name} is {item.get('size')!r} bytes; refusing objects over "
-                f"{MAX_DOWNLOAD_BYTES} bytes (or of unknown size)."
-            )
+        _check_size(bucket, name, item.get("size"), cap)
         what = f"read gs://{bucket}/{name}"
         kwargs: dict[str, Any] = {"bucket": bucket, "object": name}
         if item.get("generation"):
@@ -295,13 +322,24 @@ class GcsReportsClient:
             ):
                 raise
             # The listed generation was replaced (Play rewrites files while a
-            # month fills in): read the current one; the body cap still holds.
-            kwargs.pop("generation")
+            # month fills in): look up the current one, check its size, then
+            # read that generation.
+            meta = self._run(
+                objects.get(bucket=bucket, object=name, fields="size,generation"),
+                what,
+                object_read=True,
+            )
+            if not isinstance(meta, dict):
+                raise GcsReportsError(f"Unexpected metadata for gs://{bucket}/{name}") from None
+            _check_size(bucket, name, meta.get("size"), cap)
+            kwargs["generation"] = str(meta.get("generation") or "")
+            if not kwargs["generation"]:
+                kwargs.pop("generation")
             data = self._run(objects.get_media(**kwargs), what, object_read=True)
         if not isinstance(data, bytes):
             raise GcsReportsError(f"Unexpected download body for gs://{bucket}/{name}")
-        if len(data) > MAX_DOWNLOAD_BYTES:
-            raise GcsReportsError(f"gs://{bucket}/{name} exceeded {MAX_DOWNLOAD_BYTES} bytes.")
+        if len(data) > cap:
+            raise GcsReportsError(f"gs://{bucket}/{name} exceeded {cap} bytes.")
         return data
 
     # --- reports --------------------------------------------------------------
@@ -351,7 +389,6 @@ class GcsReportsClient:
         except GcsReportsError as e:
             return {"ok": False, "error": str(e)}
         result: dict[str, Any] = {"bucket": name, "directories": {}}
-        ok = False
         top_level = sorted({d.split("/", 1)[0] + "/" for d in reports.known_prefixes()})
         for directory in top_level:
             try:
@@ -375,11 +412,19 @@ class GcsReportsClient:
                 except PlayStoreClientError as e:
                     entry["readable"] = False
                     entry["error"] = str(e)
-            ok = ok or entry.get("readable", True)
             result["directories"][directory] = entry
-        result["ok"] = ok
-        if not ok:
-            result["hint"] = _PERMISSION_HINT
+        entries = result["directories"].values()
+        # ok only once an object was actually read: listing alone does not
+        # prove the downloads will work.
+        result["ok"] = any(e.get("readable") is True for e in entries)
+        if not result["ok"]:
+            if any("error" in e for e in entries):
+                result["hint"] = _PERMISSION_HINT
+            else:
+                result["note"] = (
+                    "The bucket lists but holds no report files yet, so read access "
+                    "could not be checked."
+                )
         return result
 
     def freshness(self, bucket: str | None, package_name: str, month: str) -> dict[str, Any]:
@@ -403,7 +448,13 @@ class GcsReportsClient:
                 entry["error"] = str(e)
                 out[kind] = entry
                 continue
+            ambiguous = [i for i in found if i.get("package_ambiguous")]
+            found = [i for i in found if not i.get("package_ambiguous")]
             updated = [str(i["updated"]) for i in found if i.get("updated")]
+            if ambiguous:
+                # Their names fit both this app and a sibling (com.a.app_pro):
+                # not counted; get_stats_report checks the Package Name column.
+                entry["ambiguous_objects"] = len(ambiguous)
             entry.update(
                 {
                     "objects": len(found),
@@ -413,7 +464,7 @@ class GcsReportsClient:
                 }
             )
             if not found:
-                entry.update(_missing(truncated))
+                entry.update(_missing(truncated or bool(ambiguous)))
             out[kind] = entry
         return {"bucket": name, "package_name": package_name, "month": ym, "reports": out}
 
@@ -428,7 +479,7 @@ class GcsReportsClient:
                     f"Reading gs://{bucket}/{item['name']} would exceed the {MAX_TOTAL_BYTES}-byte "
                     "budget for one call; narrow the request (dimension, product_id or package)."
                 )
-            data = self.download(bucket, item)
+            data = self.download(bucket, item, max_bytes=budget)
             budget -= len(data)
             try:
                 if archive:

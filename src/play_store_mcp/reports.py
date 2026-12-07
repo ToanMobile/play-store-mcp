@@ -250,7 +250,7 @@ def normalize_bucket(raw: str | None) -> str:
 def normalize_month(month: str) -> str:
     """'2026-07' or '202607' -> '202607'."""
     m = _MONTH_RE.fullmatch((month or "").strip())
-    if not m or not 1 <= int(m.group(2)) <= 12 or int(m.group(1)) < 2000:
+    if not m or not 1 <= int(m.group(2)) <= 12 or not 2000 <= int(m.group(1)) <= 2999:
         raise ReportError(f"Invalid month {str(month)[:20]!r}; use 'YYYY-MM', e.g. '2026-07'.")
     return m.group(1) + m.group(2)
 
@@ -491,7 +491,7 @@ class _StatsAcc:
     max_rows: int
     numeric: set[str] = field(default_factory=set)
     stats: dict[str, _Stat] = field(default_factory=dict)
-    groups: dict[str, dict[str, float]] = field(default_factory=dict)
+    groups: dict[str, dict[str, list[float]]] = field(default_factory=dict)
     sample: list[dict[str, str]] = field(default_factory=list)
     row_count: int = 0
     other_package: int = 0
@@ -516,7 +516,9 @@ class _StatsAcc:
             self.stats.setdefault(key, _Stat()).add(value, day)
             if self.group_key is not None and key != self.group_key:
                 bucket = self.groups.setdefault(row.get(self.group_key, "") or "(blank)", {})
-                bucket[key] = bucket.get(key, 0.0) + value
+                acc = bucket.setdefault(key, [0.0, 0.0])
+                acc[0] += value
+                acc[1] += 1
 
 
 def summarize_stats(
@@ -535,7 +537,8 @@ def summarize_stats(
     and max, and the total of all rows on the first and on the last day.
     Daily counts want ``sum``; "Current"/"Total" snapshots want
     ``last_day_total`` (the sum over that day's rows, e.g. all countries).
-    Averages and rates cannot be added up: read them per row or per group.
+    Averages and rates cannot be added up: read them per row, or use the
+    per-group ``mean`` (unweighted) that ``group_by`` gives next to ``sum``.
 
     With ``package_name``, rows whose Package Name column names another app
     are left out and counted in ``rows_other_package``.
@@ -573,15 +576,25 @@ def summarize_stats(
 def _group_result(
     acc: _StatsAcc, group_key: str, numeric_cols: list[str], max_groups: int
 ) -> dict[str, Any]:
+    """Per group and column: sum (for counts) and mean (for rates/averages)."""
     order_key = next((k for k in numeric_cols if k != group_key), None)
-    ordered = sorted(
-        acc.groups.items(),
-        key=lambda kv: -abs(kv[1].get(order_key, 0.0)) if order_key else 0.0,
-    )
+
+    def _order(kv: tuple[str, dict[str, list[float]]]) -> float:
+        cell = kv[1].get(order_key or "")
+        return -abs(cell[0]) if cell else 0.0
+
+    ordered = sorted(acc.groups.items(), key=_order)
     return {
         "group_by": group_key,
         "groups": [
-            {group_key: name, **{k: round(v, 6) for k, v in vals.items() if k in acc.stats}}
+            {
+                group_key: name,
+                **{
+                    k: {"sum": round(v[0], 6), "mean": round(v[0] / v[1], 6), "rows": int(v[1])}
+                    for k, v in vals.items()
+                    if k in acc.stats
+                },
+            }
             for name, vals in ordered[:max_groups]
         ],
         "group_count": len(acc.groups),
@@ -622,6 +635,7 @@ def summarize_financial(
     by_currency: dict[str, float] = {}
     by_split: dict[str, dict[str, float]] = {}
     by_package: dict[str, dict[str, float]] = {}
+    package_rows: dict[str, int] = {}
     rows_used = 0
     rows_skipped = 0
     for source, text in members:
@@ -644,6 +658,7 @@ def summarize_financial(
             if not package_name:
                 app = by_package.setdefault(pkg or "(blank)", {})
                 app[currency] = app.get(currency, 0.0) + amount
+                package_rows[pkg or "(blank)"] = package_rows.get(pkg or "(blank)", 0) + 1
 
     def _r(d: dict[str, float]) -> dict[str, float]:
         return {k: round(v, 6) for k, v in sorted(d.items())}
@@ -658,7 +673,9 @@ def summarize_financial(
         "note": "Totals are per currency and never summed across currencies.",
     }
     if not package_name:
-        ranked = sorted(by_package.items(), key=lambda kv: -max(map(abs, kv[1].values())))
+        # Ranked by transaction count: amounts in different currencies cannot
+        # be compared without exchange rates.
+        ranked = sorted(by_package.items(), key=lambda kv: (-package_rows[kv[0]], kv[0]))
         result["by_package"] = {k: _r(v) for k, v in ranked[:max_groups]}
         result["package_count"] = len(by_package)
         result["packages_truncated"] = len(by_package) > max_groups

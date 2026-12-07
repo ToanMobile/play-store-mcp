@@ -224,7 +224,7 @@ def get_gcs_reports_client_from_context() -> GcsReportsClient:
     """
     per_request = _credentials_from_request_headers()
     if per_request is not None:
-        return GcsReportsClient(credentials_json=per_request)
+        return GcsReportsClient(credentials_json=per_request, allow_env_bucket=False)
 
     gcs_client: GcsReportsClient | None = _shared_state.get("gcs_reports_client")
     if gcs_client is not None:
@@ -4892,7 +4892,14 @@ def list_report_objects(
     def _list() -> dict[str, Any]:
         name = client.resolve_bucket(bucket)
         found, truncated = client.find_report_objects(name, kind, month, package_name)
-        return {"bucket": name, "kind": kind, "objects": found, "truncated": truncated}
+        result = {"bucket": name, "kind": kind, "objects": found, "truncated": truncated}
+        if any(i.get("package_ambiguous") for i in found):
+            result["note"] = (
+                "Objects marked package_ambiguous may belong to a sibling app whose "
+                "package name extends this one (e.g. com.a.app_pro); get_stats_report "
+                "checks each file's Package Name column."
+            )
+        return result
 
     return _report_errors(_list)
 
@@ -4944,9 +4951,10 @@ def get_stats_report(
     first_day_total / last_day_total (all rows of that day added up, e.g.
     every country). Use sum for daily counts and last_day_total for
     "Current"/"Total" snapshots; averages and rates cannot be added up, so
-    read them per row or per group. group_by sums numeric columns per value
-    of a column (e.g. group_by="search_term" on store_performance
-    traffic_source). Rows whose Package Name is another app are left out;
+    read them per row or per group. group_by gives, per value of a column
+    (e.g. group_by="search_term" on store_performance traffic_source) and
+    per numeric column, the sum (for counts), the unweighted mean (for rates
+    and averages) and the row count. Rows whose Package Name is another app are left out;
     a subscriptions file that turns out to be a sibling app's (product ids
     and package names can both contain "_") is listed in skipped_objects.
     Setup and permission problems come back as {"error": ...}.
