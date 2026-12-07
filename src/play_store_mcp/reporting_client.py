@@ -27,6 +27,8 @@ from play_store_mcp.client import PlayStoreClientError, _run_with_backoff
 from play_store_mcp.credentials import load_service_account_credentials
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from googleapiclient._apis.playdeveloperreporting.v1beta1 import (
         PlayDeveloperReportingResource,
     )
@@ -81,7 +83,12 @@ HARD_MAX_ROWS = 100_000
 # Filter values are interpolated into an AIP-160 expression, so only allow
 # characters that real dimension values use (device models look like
 # "google/coral", SoC models like "Exynos 2100").
-_FILTER_VALUE_RE = re.compile(r"^[A-Za-z0-9 _./:+()-]{1,200}$")
+_FILTER_VALUE_RE = re.compile(r"[A-Za-z0-9 _./:+()-]{1,200}")
+# int64 dimensions: their filter values must be plain ASCII digits.
+_INT64_DIMENSIONS = frozenset({"versionCode", "deviceRamBucket"})
+_DIGITS_RE = re.compile(r"[0-9]{1,19}")
+# Package names go into resource paths; reject anything else before an API call.
+_PACKAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 
 
 @dataclass(frozen=True)
@@ -246,13 +253,23 @@ def build_filter(filters: dict[str, str] | None, allowed_dimensions: tuple[str, 
                 f"Cannot filter on dimension {dim!r}; allowed: {', '.join(allowed_dimensions)}"
             )
         sval = str(value)
-        if not _FILTER_VALUE_RE.match(sval):
+        # fullmatch, not match + "$": "$" also matches before a trailing newline.
+        if not _FILTER_VALUE_RE.fullmatch(sval):
             raise PlayStoreClientError(
                 f"Invalid filter value for {dim!r}: {sval!r} "
                 "(letters, digits, space and _ . / : + ( ) - only)"
             )
+        if dim in _INT64_DIMENSIONS and not _DIGITS_RE.fullmatch(sval):
+            raise PlayStoreClientError(f"{dim} filter must be digits, got {sval!r}")
         parts.append(f'{dim} = "{sval}"')
     return " AND ".join(parts)
+
+
+def _validate_package(package_name: str) -> None:
+    if not _PACKAGE_RE.fullmatch(package_name or ""):
+        raise PlayStoreClientError(
+            f"Invalid package name {package_name!r}: expected e.g. com.example.app"
+        )
 
 
 def _reject_unknown(
@@ -322,7 +339,7 @@ def _validate_query(
         )
     all_filters = dict(filters or {})
     if version_code:
-        if not str(version_code).isdigit():
+        if not _DIGITS_RE.fullmatch(str(version_code)):
             raise PlayStoreClientError(f"version_code must be digits, got {version_code!r}")
         all_filters["versionCode"] = str(version_code)
     return spec, chosen_metrics, chosen_dims, period, build_filter(all_filters, allowed_dims)
@@ -408,7 +425,10 @@ class ReportingClient:
         """
         try:
             info = self._execute(resource.get(name=name))
-        except (HttpError, PlayStoreClientError) as e:
+        except Exception as e:  # noqa: BLE001 — any failure here must fall back, not abort
+            # HttpError, transport errors (timeouts, TLS, OSError) or a request
+            # that cannot be built: the query itself can still succeed with
+            # the conservative fallback window.
             self._logger.warning("Freshness lookup failed; falling back", name=name, error=str(e))
             return None
         for fresh in (info.get("freshnessInfo") or {}).get("freshnesses", []):
@@ -421,22 +441,22 @@ class ReportingClient:
         end_time: dict[str, Any] | None, days: int, aggregation_period: str
     ) -> dict[str, Any]:
         if aggregation_period == "HOURLY":
-            if end_time and "hours" in end_time:
+            if end_time:
+                # Proto3 JSON omits zero ints, so a midnight latestEndTime
+                # arrives without "hours". The query endpoint caps endTime one
+                # hour below the advertised HOURLY latestEndTime (live: get
+                # says 04:00, query rejects anything after 03:00), so stay one
+                # hour behind it.
                 end = datetime(
                     end_time["year"],
                     end_time["month"],
                     end_time["day"],
-                    end_time["hours"],
+                    end_time.get("hours", 0),
                     tzinfo=UTC,
                 ) - timedelta(hours=1)
-                # The query endpoint caps endTime one hour below the
-                # metric set's advertised HOURLY latestEndTime (live: get says
-                # 04:00, query rejects anything after 03:00), so stay one
-                # hour behind it.
             else:
-                end = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(
-                    hours=6
-                )
+                # No freshness: end the window at the end of yesterday (UTC).
+                end = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
             start = end - timedelta(days=days)
             tz = {"id": "UTC"}
             return {
@@ -460,6 +480,40 @@ class ReportingClient:
             spec["startTime"]["timeZone"] = tz_daily
             spec["endTime"]["timeZone"] = tz_daily
         return spec
+
+    def _paginate(
+        self,
+        fetch: Callable[[int, str | None], Any],
+        key: str,
+        limit: int,
+        page_cap: int,
+        what: str,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Collect ``key`` items across pages until ``limit`` or no more pages.
+
+        Stops (and returns the outstanding token, so callers report
+        ``truncated``) if a page adds nothing or a token repeats, so a
+        misbehaving server cannot keep a tool call looping forever.
+        """
+        items: list[dict[str, Any]] = []
+        token: str | None = None
+        seen: set[str] = set()
+        while True:
+            try:
+                resp = self._execute(fetch(min(limit - len(items), page_cap), token))
+            except HttpError as e:
+                self._logger.exception(f"{what} failed", error=str(e))
+                raise PlayStoreClientError(f"Failed to {what}: {e.reason}") from e
+            page = resp.get(key, [])
+            items.extend(page)
+            next_token: str | None = resp.get("nextPageToken") or None
+            if not next_token or len(items) >= limit:
+                return items, next_token
+            if not page or next_token in seen:
+                self._logger.warning("Pagination made no progress; stopping", what=what)
+                return items, next_token
+            seen.add(next_token)
+            token = next_token
 
     def query_metric_set(
         self,
@@ -485,6 +539,7 @@ class ReportingClient:
         "truncated", "nextPageToken"}``; ``truncated`` is True when more rows
         exist than ``max_rows``.
         """
+        _validate_package(package_name)
         spec, chosen_metrics, chosen_dims, aggregation_period, filter_expr = _validate_query(
             metric_set,
             metrics=metrics,
@@ -512,21 +567,15 @@ class ReportingClient:
         if user_cohort:
             body["userCohort"] = user_cohort
 
-        rows: list[dict[str, Any]] = []
-        token: str | None = None
-        while True:
-            page_body = {**body, "pageSize": min(max_rows - len(rows), MAX_QUERY_PAGE_SIZE)}
+        def _fetch(page_size: int, token: str | None) -> Any:
+            page_body = {**body, "pageSize": page_size}
             if token:
                 page_body["pageToken"] = token
-            try:
-                resp = self._execute(resource.query(name=name, body=page_body))
-            except HttpError as e:
-                self._logger.exception("Vitals query failed", metric_set=metric_set, error=str(e))
-                raise PlayStoreClientError(f"Failed to query {metric_set}: {e.reason}") from e
-            rows.extend(resp.get("rows", []))
-            token = resp.get("nextPageToken") or None
-            if not token or len(rows) >= max_rows:
-                break
+            return resource.query(name=name, body=page_body)
+
+        rows, token = self._paginate(
+            _fetch, "rows", max_rows, MAX_QUERY_PAGE_SIZE, f"query {metric_set}"
+        )
 
         return {
             "metricSet": metric_set,
@@ -612,30 +661,23 @@ class ReportingClient:
         ``days`` limits to anomalies active in the last N days via the
         ``activeBetween`` filter; ``None``/0 lists all.
         """
+        _validate_package(package_name)
         max_results = max(1, min(int(max_results), 1000))
         kwargs: dict[str, Any] = {"parent": f"apps/{package_name}"}
         if days:
             start = datetime.now(UTC) - timedelta(days=max(1, min(int(days), 365)))
             kwargs["filter"] = f'activeBetween("{start.strftime("%Y-%m-%dT%H:%M:%SZ")}", UNBOUNDED)'
         service: Any = self._get_service()
-        anomalies: list[dict[str, Any]] = []
-        token: str | None = None
-        while True:
-            page_kwargs = {
-                **kwargs,
-                "pageSize": min(max_results - len(anomalies), MAX_ANOMALY_PAGE_SIZE),
-            }
+
+        def _fetch(page_size: int, token: str | None) -> Any:
+            page_kwargs = {**kwargs, "pageSize": page_size}
             if token:
                 page_kwargs["pageToken"] = token
-            try:
-                resp = self._execute(service.anomalies().list(**page_kwargs))
-            except HttpError as e:
-                self._logger.exception("anomalies.list failed", error=str(e))
-                raise PlayStoreClientError(f"Failed to list anomalies: {e.reason}") from e
-            anomalies.extend(resp.get("anomalies", []))
-            token = resp.get("nextPageToken") or None
-            if not token or len(anomalies) >= max_results:
-                break
+            return service.anomalies().list(**page_kwargs)
+
+        anomalies, token = self._paginate(
+            _fetch, "anomalies", max_results, MAX_ANOMALY_PAGE_SIZE, "list anomalies"
+        )
         return {
             "anomalies": anomalies[:max_results],
             "truncated": bool(token) or len(anomalies) > max_results,
@@ -645,25 +687,19 @@ class ReportingClient:
         """List apps the service account can read in the Reporting API (apps.search)."""
         max_results = max(1, min(int(max_results), 1000))
         service: Any = self._get_service()
-        apps: list[dict[str, Any]] = []
-        token: str | None = None
-        while True:
-            page_kwargs: dict[str, Any] = {"pageSize": min(max_results - len(apps), 1000)}
+
+        def _fetch(page_size: int, token: str | None) -> Any:
+            page_kwargs: dict[str, Any] = {"pageSize": page_size}
             if token:
                 page_kwargs["pageToken"] = token
-            try:
-                resp = self._execute(service.apps().search(**page_kwargs))
-            except HttpError as e:
-                self._logger.exception("apps.search failed", error=str(e))
-                raise PlayStoreClientError(f"Failed to search apps: {e.reason}") from e
-            apps.extend(resp.get("apps", []))
-            token = resp.get("nextPageToken") or None
-            if not token or len(apps) >= max_results:
-                break
+            return service.apps().search(**page_kwargs)
+
+        apps, token = self._paginate(_fetch, "apps", max_results, 1000, "search apps")
         return {"apps": apps[:max_results], "truncated": bool(token) or len(apps) > max_results}
 
     def fetch_release_filter_options(self, package_name: str) -> dict[str, Any]:
         """Return tracks/releases/version codes usable as vitals filters."""
+        _validate_package(package_name)
         service: Any = self._get_service()
         try:
             return self._execute(

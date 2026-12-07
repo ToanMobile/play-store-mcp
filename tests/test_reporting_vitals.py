@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -122,11 +123,13 @@ def test_legacy_queries_only_send_names_from_discovery(method, metric_set):
 def test_metric_set_specs_match_discovery(name):
     spec = rc.METRIC_SETS[name]
     disc = _discovery_set(name)
-    assert set(spec.metrics) <= set(disc["metrics"])
-    assert set(spec.default_metrics) <= set(spec.metrics)
-    assert set(spec.dimensions) <= set(disc["dimensions"])
+    # Equality, not subset: every metric/dimension/period Google documents
+    # must be queryable, and nothing else may be sent.
+    assert set(spec.metrics) == set(disc["metrics"])
+    assert set(spec.default_metrics) == set(spec.metrics)
+    assert set(spec.dimensions) == set(disc["dimensions"])
     assert list(spec.required_dimensions) == disc["required"]
-    assert set(spec.aggregation_periods) <= set(disc["aggregation"])
+    assert set(spec.aggregation_periods) == set(disc["aggregation"])
     assert re.match(_query_resource_pattern(name), f"apps/{PKG}/{spec.resource_id}")
     # Every rate set exposes the user-weighted variants Play thresholds use.
     weighted = [m for m in disc["metrics"] if m.endswith("UserWeighted")]
@@ -222,13 +225,35 @@ def test_dimensions_and_filters_are_sent():
         {"metric_set": "crashrate", "version_code": '1" OR versionCode = "2'},
         {"metric_set": "crashrate", "filters": {"countryCode": 'VN" OR "1"="1'}},
         {"metric_set": "crashrate", "filters": {"issueId": "x"}},
+        {"metric_set": "crashrate", "filters": {"versionCode": "abc"}},
+        {"metric_set": "crashrate", "filters": {"versionCode": "1a"}},
+        {"metric_set": "crashrate", "filters": {"deviceRamBucket": "4GB"}},
+        {"metric_set": "crashrate", "filters": {"countryCode": "VN\n"}},
+        {"metric_set": "crashrate", "version_code": "\u00b2"},
+        {"metric_set": "crashrate", "package_name": "com/evil"},
+        {"metric_set": "crashrate", "package_name": ""},
     ],
 )
 def test_invalid_input_is_rejected_before_any_api_call(kwargs):
     service, resource = _mock_service()
+    package = kwargs.pop("package_name", PKG)
     with pytest.raises(PlayStoreClientError):
-        _client(service).query_metric_set(PKG, **kwargs)
+        _client(service).query_metric_set(package, **kwargs)
+    # Neither the freshness lookup nor the query (nor even the resource
+    # lookup) may happen for invalid input.
+    service.vitals.assert_not_called()
+    resource.get.assert_not_called()
     resource.query.assert_not_called()
+
+
+def test_int64_filter_values_accept_digits():
+    service, resource = _mock_service()
+    _client(service).query_metric_set(
+        PKG, "crashrate", filters={"versionCode": "1500", "deviceRamBucket": "4096"}
+    )
+    assert resource.query.call_args.kwargs["body"]["filter"] == (
+        'versionCode = "1500" AND deviceRamBucket = "4096"'
+    )
 
 
 def test_end_time_comes_from_freshness():
@@ -297,14 +322,123 @@ def test_hourly_default_metrics_drop_user_weighted():
     assert out["metrics"] == sent
 
 
-def test_freshness_failure_falls_back_to_yesterday():
-    service, resource = _mock_service()
+class _FrozenDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):  # noqa: ARG003
+        return datetime(2026, 3, 10, 15, 30, tzinfo=UTC)
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    monkeypatch.setattr(rc, "datetime", _FrozenDateTime)
+
+
+def _forbidden():
     resp = MagicMock()
     resp.status = 403
-    resource.get.return_value.execute.side_effect = HttpError(resp=resp, content=b"denied")
+    return HttpError(resp=resp, content=b"denied")
+
+
+@pytest.mark.parametrize(
+    "error", [_forbidden(), TimeoutError("read timed out"), OSError("tls eof"), TypeError("bad")]
+)
+@pytest.mark.usefixtures("frozen_now")
+def test_freshness_failure_falls_back_to_yesterday(error):
+    service, resource = _mock_service()
+    resource.get.return_value.execute.side_effect = error
     out = _client(service).query_metric_set(PKG, "crashrate", days=2)
-    assert "endTime" in out["timelineSpec"]
+    assert out["timelineSpec"] == {
+        "aggregationPeriod": "DAILY",
+        "startTime": {"year": 2026, "month": 3, "day": 7},
+        "endTime": {"year": 2026, "month": 3, "day": 9},
+    }
     resource.query.assert_called_once()
+
+
+@pytest.mark.usefixtures("frozen_now")
+def test_hourly_freshness_failure_ends_at_end_of_yesterday():
+    service, resource = _mock_service()
+    resource.get.return_value.execute.side_effect = OSError("down")
+    out = _client(service).query_metric_set(PKG, "anrrate", days=1, aggregation_period="HOURLY")
+    utc = {"id": "UTC"}
+    assert out["timelineSpec"]["endTime"] == {
+        "year": 2026,
+        "month": 3,
+        "day": 10,
+        "hours": 0,
+        "timeZone": utc,
+    }
+    assert out["timelineSpec"]["startTime"] == {
+        "year": 2026,
+        "month": 3,
+        "day": 9,
+        "hours": 0,
+        "timeZone": utc,
+    }
+
+
+def test_hourly_freshness_at_midnight_without_hours_key():
+    # Proto3 JSON omits hours=0: midnight arrives as a bare date.
+    fresh = {
+        "freshnessInfo": {
+            "freshnesses": [
+                {
+                    "aggregationPeriod": "HOURLY",
+                    "latestEndTime": {
+                        "year": 2026,
+                        "month": 1,
+                        "day": 9,
+                        "timeZone": {"id": "UTC"},
+                    },
+                }
+            ]
+        }
+    }
+    service, resource = _mock_service(freshness=fresh)
+    _client(service).query_metric_set(PKG, "crashrate", days=1, aggregation_period="HOURLY")
+    spec = resource.query.call_args.kwargs["body"]["timelineSpec"]
+    assert spec["endTime"] == {
+        "year": 2026,
+        "month": 1,
+        "day": 8,
+        "hours": 23,
+        "timeZone": {"id": "UTC"},
+    }
+
+
+def test_pagination_stops_on_repeated_token():
+    service, resource = _mock_service(
+        pages=[
+            {"rows": [{"metrics": []}], "nextPageToken": "same"},
+            {"rows": [{"metrics": []}], "nextPageToken": "same"},
+            {"rows": [{"metrics": []}], "nextPageToken": "same"},
+        ]
+    )
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
+    assert resource.query.call_count == 2
+    assert len(out["rows"]) == 2
+    assert out["truncated"] is True
+
+
+def test_pagination_stops_on_empty_page_with_token():
+    service, resource = _mock_service(
+        pages=[
+            {"rows": [{"metrics": []}], "nextPageToken": "a"},
+            {"rows": [], "nextPageToken": "b"},
+        ]
+    )
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
+    assert resource.query.call_count == 2
+    assert out["truncated"] is True
+
+
+def test_anomaly_pagination_stops_on_repeated_token():
+    service = MagicMock()
+    lst = service.anomalies.return_value.list
+    lst.return_value.execute.return_value = {"anomalies": [{"name": "a"}], "nextPageToken": "t"}
+    out = _client(service).list_anomalies(PKG, max_results=500)
+    assert lst.call_count == 2
+    assert out["truncated"] is True
 
 
 def test_query_http_error_becomes_client_error():
@@ -451,7 +585,18 @@ def test_new_vitals_tools_work_in_read_only_mode(monkeypatch, fake_reporting):
     fake_reporting.list_anomalies.return_value = {"anomalies": [], "truncated": False}
     fake_reporting.search_apps.return_value = {"apps": [], "truncated": False}
     fake_reporting.fetch_release_filter_options.return_value = {"tracks": []}
-    assert "error" not in server.query_vitals(PKG, "crashrate")
+    for tool, args in (
+        ("query_vitals", ("crashrate",)),
+        ("get_slow_start_rate", ()),
+        ("get_slow_rendering_rate", ()),
+        ("get_lmk_rate", ()),
+        ("get_error_counts", ()),
+        ("get_memory_usage", ()),
+    ):
+        out = getattr(server, tool)(PKG, *args)
+        assert out["packageName"] == PKG, tool
+        assert "rows" in out, tool
+    assert fake_reporting.query_metric_set.call_count == 6
     assert server.list_vitals_anomalies(PKG)["totalAnomalies"] == 0
     assert server.list_reporting_apps()["apps"] == []
     assert server.get_release_filter_options(PKG) == {"tracks": []}
