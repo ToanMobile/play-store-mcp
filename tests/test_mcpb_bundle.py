@@ -102,22 +102,29 @@ def test_every_option_is_used_and_every_reference_exists(build: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("chosen", "read_only", "public"),
+    ("chosen", "expected"),
     [
-        ({}, True, False),
-        ({"allow_writes": True}, False, False),
-        ({"public_store": True}, True, True),
+        ({}, "True False None None"),
+        ({"allow_writes": True}, "False False None None"),
+        ({"public_store": True}, "True True None None"),
+        ({"default_package": "com.example.app"}, "True False com.example.app None"),
+        ({"reports_bucket": "pubsite_prod_rev_01"}, "True False None pubsite_prod_rev_01"),
     ],
 )
-def test_options_reach_the_server(
-    build: Any, chosen: dict[str, bool], read_only: bool, public: bool
-) -> None:
+def test_options_reach_the_server(build: Any, chosen: dict[str, bool | str], expected: str) -> None:
     options = _environment(build.manifest("arm64"), credentials_file="/key.json", **chosen)
     assert options["GOOGLE_APPLICATION_CREDENTIALS"] == "/key.json"
     inherited = {k: v for k, v in os.environ.items() if not k.startswith(("PLAY_STORE", "GOOGLE"))}
     code = (
-        "from play_store_mcp import default_package, public_store, server\n"
-        "print(server.READ_ONLY, public_store.enabled(), default_package.configured_package())"
+        "import os\n"
+        "from play_store_mcp import default_package, gcs_reports_client, public_store, reports\n"
+        "from play_store_mcp import server\n"
+        "try:\n"
+        "    bucket = reports.normalize_bucket(os.environ.get(gcs_reports_client.BUCKET_ENV))\n"
+        "except reports.ReportError:\n"
+        "    bucket = None\n"
+        "package = default_package.configured_package()\n"
+        "print(server.READ_ONLY, public_store.enabled(), package, bucket)"
     )
     done = subprocess.run(
         [sys.executable, "-c", code],
@@ -126,7 +133,7 @@ def test_options_reach_the_server(
         text=True,
         check=True,
     )
-    assert done.stdout.strip().splitlines()[-1] == f"{read_only} {public} None"
+    assert done.stdout.strip().splitlines()[-1] == expected
 
 
 def test_failed_smoke_test_keeps_the_old_bundle(
@@ -139,21 +146,25 @@ def test_failed_smoke_test_keeps_the_old_bundle(
     assert [(p.name, p.read_text()) for p in out.iterdir()] == [(BUNDLE, "old")]
 
 
-@pytest.mark.parametrize("sidecar", [None, "", "0" * 64])
+@pytest.mark.parametrize("sidecar", [None, b"", b"0" * 64, b"\xff\xfe"])
 def test_binary_must_match_its_checksum(
-    build: Any, binary: Path, out: Path, capsys: Any, sidecar: str | None
+    build: Any, binary: Path, out: Path, capsys: Any, sidecar: bytes | None
 ) -> None:
     path = binary.with_name(f"{binary.name}.sha256")
     if sidecar is None:
         path.unlink()
     else:
-        path.write_text(sidecar)
+        path.write_bytes(sidecar)
     assert build.main([str(binary), str(out)]) == 1
     assert ".sha256" in capsys.readouterr().err
     assert not out.exists()
 
 
-def test_usage_errors(build: Any, binary: Path, tmp_path: Path, capsys: Any) -> None:
+def test_usage_errors(
+    build: Any, binary: Path, tmp_path: Path, capsys: Any, monkeypatch: Any
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(build, "_smoke", lambda _path: [])
     other = tmp_path / "something-else"
     other.write_text("x")
     for args in (
@@ -163,6 +174,7 @@ def test_usage_errors(build: Any, binary: Path, tmp_path: Path, capsys: Any) -> 
         [str(other)],
         [str(tmp_path / "missing" / binary.name)],
         [str(binary), str(other)],
+        [str(binary), "--help"],
     ):
         assert build.main(args) == 2, args
         assert capsys.readouterr().err

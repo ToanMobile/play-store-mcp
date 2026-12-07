@@ -138,9 +138,9 @@ def _checked_bytes(binary: Path) -> bytes:
     sidecar = binary.with_name(f"{binary.name}.sha256")
     if not sidecar.is_file():
         raise CheckError(f"no checksum file {sidecar.name} next to the binary")
-    expected = (sidecar.read_text(encoding="utf-8").split() or [""])[0].lower()
+    expected = (sidecar.read_bytes().split() or [b""])[0].lower()
     data = binary.read_bytes()
-    if hashlib.sha256(data).hexdigest() != expected:
+    if hashlib.sha256(data).hexdigest().encode() != expected:
         raise CheckError(f"the binary does not match {sidecar.name}")
     return data
 
@@ -210,7 +210,7 @@ def build(binary: Path, out_dir: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) not in (1, 2) or args[0].startswith("-"):
+    if len(args) not in (1, 2) or any(a.startswith("-") for a in args):
         print(__doc__, file=sys.stderr)
         return 2
     out_dir = Path(args[1]) if len(args) == 2 else ROOT / "dist"

@@ -96,6 +96,14 @@ export PLAY_STORE_GCS_BUCKET=pubsite_prod_rev_...
 play-store-mcp doctor --package com.your.actual.app
 ```
 
+With the macOS binary or the Claude Desktop bundle there may be no `play-store-mcp` command:
+run the binary that you built instead. Set the variables above in that terminal first, because
+it does not see what you entered in Claude Desktop.
+
+```bash
+dist/play-store-mcp-macos-arm64 doctor --package com.your.actual.app
+```
+
 It checks the key, each API and the bucket with read requests only, and says what to fix.
 New permissions can take a while to become active.
 
