@@ -147,6 +147,72 @@ def test_install_rejects_malformed_checksum(tmp_path, binary):
     assert not (tmp_path / "bin").exists()
 
 
+def test_install_empty_sha256_never_falls_back(tmp_path, binary):
+    # A failed fetch of the trusted hash gives --sha256 "": that must not fall
+    # back to a (possibly attacker-supplied) sidecar ...
+    Path(f"{binary}.sha256").write_text(f"{_sha(binary)}  {binary.name}\n")
+    result = _run(INSTALL, "--sha256", "", str(binary), "bin", cwd=tmp_path)
+    assert result.returncode == 2
+    assert not (tmp_path / "bin").exists()
+    # ... nor, combined with --skip-checksum, to no check at all.
+    Path(f"{binary}.sha256").unlink()
+    result = _run(INSTALL, "--sha256", "", "--skip-checksum", str(binary), "bin", cwd=tmp_path)
+    assert result.returncode == 2
+    assert not (tmp_path / "bin").exists()
+
+
+def test_install_sha256_and_skip_checksum_are_exclusive(tmp_path, binary):
+    result = _run(
+        INSTALL, "--sha256", _sha(binary), "--skip-checksum", str(binary), "bin", cwd=tmp_path
+    )
+    assert result.returncode == 2
+    assert not (tmp_path / "bin").exists()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{sha}  play-store-mcp-macos-arm64\r\n",
+        "{sha}\n{sha}\n",
+        "not-a-hash  play-store-mcp-macos-arm64\n",
+        "",
+    ],
+)
+def test_install_rejects_malformed_sidecar(tmp_path, binary, content):
+    Path(f"{binary}.sha256").write_text(content.format(sha=_sha(binary)), newline="")
+    result = _run(INSTALL, str(binary), "bin", cwd=tmp_path)
+    assert result.returncode == 2
+    assert not (tmp_path / "bin").exists()
+
+
+@pytest.mark.parametrize("content", ["{sha}\n", "{sha}  play-store-mcp-macos-arm64\n"])
+def test_install_accepts_well_formed_sidecar(tmp_path, binary, content):
+    Path(f"{binary}.sha256").write_text(content.format(sha=_sha(binary)))
+    result = _run(INSTALL, str(binary), "bin", cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def test_install_dir_that_is_a_file_exits_2(tmp_path, binary):
+    (tmp_path / "bin").write_text("a file")
+    result = _run(INSTALL, "--skip-checksum", str(binary), "bin", cwd=tmp_path)
+    assert result.returncode == 2
+    assert "not a directory" in result.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+def test_install_dir_not_writable_exits_2(tmp_path, binary):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        result = _run(INSTALL, "--skip-checksum", str(binary), str(locked), cwd=tmp_path)
+    finally:
+        locked.chmod(0o700)
+    assert result.returncode == 2
+    assert "cannot write" in result.stderr
+    assert list(locked.iterdir()) == []
+
+
 def test_install_skip_checksum_installs(tmp_path, binary):
     result = _run(INSTALL, "--skip-checksum", str(binary), "bin", cwd=tmp_path)
     assert result.returncode == 0, result.stderr
@@ -231,10 +297,14 @@ def test_install_clears_quarantine_on_the_installed_file(tmp_path, binary):
 
 
 def _build_tree(tmp_path: Path, *, smoke_rc: int) -> tuple[Path, dict[str, str]]:
-    """A copy of the repo layout build.sh needs, with every tool stubbed."""
+    """A copy of the repo layout build.sh needs, with every tool stubbed.
+
+    The uv and smoke (python) stubs append their argv to tmp_path/calls.log.
+    """
     root = tmp_path / "repo"
     (root / "packaging" / "macos").mkdir(parents=True)
     shutil.copy(BUILD, root / "packaging" / "macos" / "build.sh")
+    log = tmp_path / "calls.log"
     venv_bin = root / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
     _write_exe(
@@ -246,16 +316,28 @@ def _build_tree(tmp_path: Path, *, smoke_rc: int) -> tuple[Path, dict[str, str]]
         "esac; shift; done\n"
         'mkdir -p "$dist" && printf "built-binary" > "$dist/$name"\n',
     )
-    _write_exe(venv_bin / "python", f"#!/bin/sh\nexit {smoke_rc}\n")
+    _write_exe(
+        venv_bin / "python",
+        f'#!/bin/sh\necho "smoke $*" >> "{log}"\n'
+        f'[ "$(cat "$2")" = built-binary ] || exit 9\nexit {smoke_rc}\n',
+    )
     fake_bin = tmp_path / "fakebin"
     fake_bin.mkdir()
     _write_exe(
         fake_bin / "uname",
         '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n',
     )
-    _write_exe(fake_bin / "uv", "#!/bin/sh\nexit 0\n")
+    _write_exe(fake_bin / "uv", f'#!/bin/sh\necho "uv $*" >> "{log}"\n')
     env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
     return root, env
+
+
+def _calls(tmp_path: Path) -> list[str]:
+    return (tmp_path / "calls.log").read_text().splitlines()
+
+
+def _build(root: Path, out: str, cwd: Path, env: dict[str, str]):
+    return _run(root / "packaging" / "macos" / "build.sh", out, cwd=cwd, env=env)
 
 
 def test_build_refuses_non_macos_before_doing_anything(tmp_path):
@@ -279,8 +361,15 @@ def test_build_publishes_binary_and_checksum_after_smoke_passes(tmp_path):
     # A relative OUT_DIR is relative to the caller, not the repo; CDPATH is ignored.
     (tmp_path / "decoy" / "out").mkdir(parents=True)
     env["CDPATH"] = str(tmp_path / "decoy")
-    result = _run(root / "packaging" / "macos" / "build.sh", "out", cwd=caller, env=env)
+    result = _build(root, "out", caller, env)
     assert result.returncode == 0, result.stderr
+    uv_call, smoke_call = _calls(tmp_path)
+    assert uv_call == "uv sync --locked --inexact --extra build --quiet"
+    # The smoke test ran on the fresh build in the temp dir, not on OUT.
+    smoke_args = smoke_call.split()
+    assert smoke_args[1] == "packaging/macos/smoke.py"
+    assert smoke_args[2].endswith("/dist/play-store-mcp-macos-arm64")
+    assert not smoke_args[2].startswith(str(caller))
     out = caller / "out"
     binary = out / "play-store-mcp-macos-arm64"
     assert binary.read_bytes() == b"built-binary"
@@ -298,12 +387,55 @@ def test_build_publishes_nothing_when_smoke_fails(tmp_path):
     old = out / "play-store-mcp-macos-arm64"
     old.write_bytes(b"previous-build")
     Path(f"{old}.sha256").write_text(f"{_sha(old)}  {old.name}\n")
-    result = _run(root / "packaging" / "macos" / "build.sh", str(out), cwd=tmp_path, env=env)
+    result = _build(root, str(out), tmp_path, env)
     assert result.returncode != 0
     # The previous, tested build and its checksum are untouched; no temp files.
     assert old.read_bytes() == b"previous-build"
     assert Path(f"{old}.sha256").read_text().split()[0] == _sha(old)
     assert sorted(p.name for p in out.iterdir()) == [old.name, f"{old.name}.sha256"]
+
+
+def test_failed_build_does_not_create_out_dir(tmp_path):
+    root, env = _build_tree(tmp_path, smoke_rc=1)
+    result = _build(root, "new-out", tmp_path, env)
+    assert result.returncode != 0
+    assert not (tmp_path / "new-out").exists()
+
+
+def test_build_replaces_a_previous_build(tmp_path):
+    root, env = _build_tree(tmp_path, smoke_rc=0)
+    out = tmp_path / "out"
+    out.mkdir()
+    old = out / "play-store-mcp-macos-arm64"
+    old.write_bytes(b"previous-build")
+    Path(f"{old}.sha256").write_text(f"{_sha(old)}  {old.name}\n")
+    result = _build(root, str(out), tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    assert old.read_bytes() == b"built-binary"
+    assert Path(f"{old}.sha256").read_text().split() == [_sha(old), old.name]
+    assert sorted(p.name for p in out.iterdir()) == [old.name, f"{old.name}.sha256"]
+
+
+@pytest.mark.parametrize(
+    "blocker", ["play-store-mcp-macos-arm64", "play-store-mcp-macos-arm64.sha256"]
+)
+def test_build_refuses_when_target_is_a_directory(tmp_path, blocker):
+    root, env = _build_tree(tmp_path, smoke_rc=0)
+    out = tmp_path / "out"
+    (out / blocker).mkdir(parents=True)
+    result = _build(root, str(out), tmp_path, env)
+    assert result.returncode == 2
+    assert "is a directory" in result.stderr
+    assert not (tmp_path / "calls.log").exists()  # refused before building
+    assert [p.name for p in out.iterdir()] == [blocker]
+
+
+def test_build_refuses_out_dir_that_is_a_file(tmp_path):
+    root, env = _build_tree(tmp_path, smoke_rc=0)
+    (tmp_path / "out").write_text("a file")
+    result = _build(root, "out", tmp_path, env)
+    assert result.returncode == 2
+    assert not (tmp_path / "calls.log").exists()
 
 
 # ------------------------------------------------------------------ smoke.py

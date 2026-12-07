@@ -22,11 +22,20 @@ unset CDPATH  # `cd relative` must not resolve elsewhere or print a path
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${1:-$ROOT/dist}"
-case "$OUT" in -*) OUT="./$OUT" ;; esac
-mkdir -p -- "$OUT"
-OUT="$(cd -- "$OUT" && pwd)"  # absolute before we cd into the repo
+# Absolute before we cd into the repo, without creating it: OUT_DIR is only
+# created when there is a tested binary to publish.
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 ARCH="$(uname -m)"
 NAME="play-store-mcp-macos-$ARCH"
+BIN="$OUT/$NAME"
+if [[ -e "$OUT" && ! -d "$OUT" ]]; then
+  echo "build.sh: OUT_DIR exists and is not a directory: $OUT" >&2
+  exit 2
+fi
+if [[ -d "$BIN" || -d "$BIN.sha256" ]]; then
+  echo "build.sh: $BIN (or its .sha256) is a directory; remove it first" >&2
+  exit 2
+fi
 WORK="$(mktemp -d)"
 STAGED_BIN=""
 STAGED_SUM=""
@@ -62,7 +71,7 @@ BUILT="$WORK/dist/$NAME"
 .venv/bin/python packaging/macos/smoke.py "$BUILT"
 
 SUM="$(shasum -a 256 -- "$BUILT" | cut -d' ' -f1)"
-BIN="$OUT/$NAME"
+mkdir -p -- "$OUT"
 STAGED_BIN="$(mktemp "$OUT/.$NAME.XXXXXX")"
 STAGED_SUM="$(mktemp "$OUT/.$NAME.sha256.XXXXXX")"
 cat -- "$BUILT" > "$STAGED_BIN"

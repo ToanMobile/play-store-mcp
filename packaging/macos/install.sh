@@ -20,7 +20,8 @@
 # signed, not notarized, so Gatekeeper would otherwise block it). Finally an
 # .mcp.json entry is printed, with read-only mode on.
 #
-# Exit codes: 0 ok, 2 usage error or bad path, 3 checksum mismatch.
+# Exit codes: 0 ok, 2 usage error, bad path or malformed checksum,
+# 3 checksum mismatch.
 set -euo pipefail
 export LC_ALL=C  # byte-wise character classes and tr ranges
 unset CDPATH     # `cd relative` must not resolve elsewhere or print a path
@@ -40,10 +41,16 @@ safe_path() {
 
 EXPECTED=""
 EXPECTED_FROM=""
+SHA_GIVEN=0
 SKIP_CHECKSUM=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --sha256) [[ $# -ge 2 ]] || usage; EXPECTED="$2"; EXPECTED_FROM="--sha256"; shift 2 ;;
+    --sha256)
+      [[ $# -ge 2 ]] || usage
+      # An empty value (e.g. a failed fetch of the trusted hash) must not
+      # silently fall back to the sidecar or to no check at all.
+      [[ -n "$2" ]] || { echo "install.sh: --sha256 needs a value" >&2; exit 2; }
+      EXPECTED="$2"; EXPECTED_FROM="--sha256"; SHA_GIVEN=1; shift 2 ;;
     --skip-checksum) SKIP_CHECKSUM=1; shift ;;
     --help|-h) usage ;;
     --) shift; break ;;
@@ -52,6 +59,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ $# -ge 1 && $# -le 2 ]] || usage
+if [[ "$SHA_GIVEN" -eq 1 && "$SKIP_CHECKSUM" -eq 1 ]]; then
+  echo "install.sh: --sha256 and --skip-checksum are mutually exclusive" >&2
+  exit 2
+fi
 
 SRC="$(safe_path "$1")"
 DEST_DIR="$(safe_path "${2:-$HOME/.local/bin}")"
@@ -61,6 +72,10 @@ DEST_DIR="$(safe_path "${2:-$HOME/.local/bin}")"
 # creating anything; \ and " are escaped below.
 if [[ "$DEST_DIR" == *[[:cntrl:]]* || "$PWD" == *[[:cntrl:]]* ]]; then
   echo "install.sh: install path contains control characters" >&2
+  exit 2
+fi
+if [[ -e "$DEST_DIR" && ! -d "$DEST_DIR" ]]; then
+  echo "install.sh: INSTALL_DIR exists and is not a directory: $DEST_DIR" >&2
   exit 2
 fi
 
@@ -82,8 +97,14 @@ trap cleanup EXIT
 STAGED="$STAGE/play-store-mcp"
 cat -- "$SRC" > "$STAGED"  # private copy: checked and installed from here
 
-if [[ -z "$EXPECTED" && -f "$SRC.sha256" ]]; then
-  EXPECTED="$(cut -d' ' -f1 < "$SRC.sha256")"
+if [[ "$SHA_GIVEN" -eq 0 && -f "$SRC.sha256" ]]; then
+  # Exactly one line: "<64 hex>" optionally followed by "  <name>".
+  SIDECAR="$(cat -- "$SRC.sha256")"
+  if [[ ! "$SIDECAR" =~ ^[0-9a-fA-F]{64}(\ [^[:cntrl:]]*)?$ ]]; then
+    echo "install.sh: malformed checksum file: $SRC.sha256" >&2
+    exit 2
+  fi
+  EXPECTED="${SIDECAR%% *}"
   EXPECTED_FROM="$SRC.sha256 (integrity only, not authenticity)"
 fi
 if [[ -n "$EXPECTED" ]]; then
@@ -103,7 +124,10 @@ elif [[ "$SKIP_CHECKSUM" -eq 0 ]]; then
   exit 2
 fi
 
-mkdir -p -- "$DEST_DIR"
+if ! mkdir -p -- "$DEST_DIR" 2>/dev/null || [[ ! -w "$DEST_DIR" ]]; then
+  echo "install.sh: cannot write to INSTALL_DIR: $DEST_DIR" >&2
+  exit 2
+fi
 DEST_DIR="$(cd -- "$DEST_DIR" && pwd)"  # absolute: the printed config needs it
 DEST="$DEST_DIR/play-store-mcp"
 if [[ -d "$DEST" ]]; then
