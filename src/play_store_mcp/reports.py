@@ -27,7 +27,7 @@ import io
 import math
 import re
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -336,8 +336,13 @@ def decode_report_bytes(data: bytes) -> str:
         ) from None
 
 
-def extract_csv_from_zip(data: bytes) -> list[tuple[str, bytes]]:
-    """CSV members of a zip archive, with member-count and size caps."""
+def extract_csv_from_zip(data: bytes, max_bytes: int | None = None) -> list[tuple[str, bytes]]:
+    """CSV members of a zip archive, with member-count and size caps.
+
+    ``max_bytes`` (default MAX_DECOMPRESSED_BYTES) bounds the decompressed
+    total across all members.
+    """
+    limit = MAX_DECOMPRESSED_BYTES if max_bytes is None else max_bytes
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
@@ -349,14 +354,12 @@ def extract_csv_from_zip(data: bytes) -> list[tuple[str, bytes]]:
                 f"Zip has {len(infos)} members; refusing more than {MAX_ZIP_MEMBERS}."
             )
         out: list[tuple[str, bytes]] = []
-        budget = MAX_DECOMPRESSED_BYTES
+        budget = limit
         for info in infos:
             if not info.filename.lower().endswith(".csv"):
                 continue
             if info.file_size > budget:
-                raise ReportError(
-                    f"Zip member {info.filename[:80]!r} expands past {MAX_DECOMPRESSED_BYTES} bytes."
-                )
+                raise ReportError(f"Zip member {info.filename[:80]!r} expands past {limit} bytes.")
             try:
                 with archive.open(info) as member:
                     # Read one byte past the budget: the declared size can lie.
@@ -366,9 +369,7 @@ def extract_csv_from_zip(data: bytes) -> list[tuple[str, bytes]]:
                     f"Could not read zip member {info.filename[:80]!r}: {exc}"
                 ) from None
             if len(chunk) > budget:
-                raise ReportError(
-                    f"Zip member {info.filename[:80]!r} expands past {MAX_DECOMPRESSED_BYTES} bytes."
-                )
+                raise ReportError(f"Zip member {info.filename[:80]!r} expands past {limit} bytes.")
             budget -= len(chunk)
             out.append((info.filename, chunk))
     if not out:
@@ -433,53 +434,103 @@ def parse_number(value: str | None) -> float | None:
 # --- Aggregation -----------------------------------------------------------------
 
 _DATE_KEY = "date"
+_PACKAGE_KEY = "package_name"
+_PLACEHOLDERS = frozenset({"", "-", "N/A", "NA"})
+
+
+def is_blank(cell: str | None) -> bool:
+    """Empty or a placeholder ("-", "N/A"): no value, but not a non-number."""
+    return cell is None or cell.strip() in _PLACEHOLDERS
 
 
 @dataclass
 class _Stat:
+    """One numeric column: row-level sum/min/max and per-day totals."""
+
     total: float = 0.0
     count: int = 0
     minimum: float = math.inf
     maximum: float = -math.inf
-    first: tuple[str, float] | None = None
-    last: tuple[str, float] | None = None
+    by_day: dict[str, float] = field(default_factory=dict)
 
     def add(self, value: float, day: str) -> None:
         self.total += value
         self.count += 1
         self.minimum = min(self.minimum, value)
         self.maximum = max(self.maximum, value)
-        if self.first is None or day < self.first[0]:
-            self.first = (day, value)
-        if self.last is None or day >= self.last[0]:
-            self.last = (day, value)
+        if day:
+            self.by_day[day] = self.by_day.get(day, 0.0) + value
 
     def as_dict(self) -> dict[str, Any]:
+        days = sorted(self.by_day)
         return {
             "sum": round(self.total, 6),
             "mean": round(self.total / self.count, 6),
             "min": self.minimum,
             "max": self.maximum,
-            "first": self.first[1] if self.first else None,
-            "last": self.last[1] if self.last else None,
             "values": self.count,
+            "first_day": days[0] if days else None,
+            "first_day_total": round(self.by_day[days[0]], 6) if days else None,
+            "last_day": days[-1] if days else None,
+            "last_day_total": round(self.by_day[days[-1]], 6) if days else None,
         }
+
+
+@dataclass
+class _StatsAcc:
+    headers: list[str]
+    group_key: str | None
+    max_rows: int
+    numeric: set[str] = field(default_factory=set)
+    stats: dict[str, _Stat] = field(default_factory=dict)
+    groups: dict[str, dict[str, float]] = field(default_factory=dict)
+    sample: list[dict[str, str]] = field(default_factory=list)
+    row_count: int = 0
+    other_package: int = 0
+
+    def __post_init__(self) -> None:
+        self.numeric = {h for h in self.headers if h != _DATE_KEY}
+
+    def add(self, row: dict[str, str]) -> None:
+        self.row_count += 1
+        day = row.get(_DATE_KEY, "")
+        if len(self.sample) < self.max_rows:
+            self.sample.append(row)
+        for key in list(self.numeric):
+            cell = row.get(key, "")
+            if is_blank(cell):
+                continue
+            value = parse_number(cell)
+            if value is None:
+                self.numeric.discard(key)
+                self.stats.pop(key, None)
+                continue
+            self.stats.setdefault(key, _Stat()).add(value, day)
+            if self.group_key is not None and key != self.group_key:
+                bucket = self.groups.setdefault(row.get(self.group_key, "") or "(blank)", {})
+                bucket[key] = bucket.get(key, 0.0) + value
 
 
 def summarize_stats(
     text: str,
     *,
     source: str,
+    package_name: str | None = None,
     group_by: str | None = None,
     max_rows: int = 100,
     max_groups: int = 50,
 ) -> dict[str, Any]:
     """Header-driven summary of a stats CSV.
 
-    A column is numeric when every non-blank cell parses as a number. Per
-    numeric column: sum, mean, min, max, first and last (by Date). Daily
-    counts want ``sum``; "Current"/"Total" snapshots, averages and rates want
-    ``last`` or ``mean`` — summing those is meaningless.
+    A column is numeric when every non-blank cell parses as a number ("-"
+    and "N/A" count as blank). Per numeric column: row-level sum, mean, min
+    and max, and the total of all rows on the first and on the last day.
+    Daily counts want ``sum``; "Current"/"Total" snapshots want
+    ``last_day_total`` (the sum over that day's rows, e.g. all countries).
+    Averages and rates cannot be added up: read them per row or per group.
+
+    With ``package_name``, rows whose Package Name column names another app
+    are left out and counted in ``rows_other_package``.
     """
     headers, rows = read_csv(text)
     group_key = normalize_header(group_by) if group_by else None
@@ -487,56 +538,47 @@ def summarize_stats(
         raise ReportError(
             f"{source}: no column {group_by!r} to group by. Available headers: {', '.join(headers)}."
         )
-    numeric = {h: True for h in headers if h != _DATE_KEY}
-    stats: dict[str, _Stat] = {}
-    groups: dict[str, dict[str, float]] = {}
-    sample: list[dict[str, str]] = []
-    row_count = 0
-    days: set[str] = set()
+    acc = _StatsAcc(headers, group_key, max_rows)
+    check_package = package_name is not None and _PACKAGE_KEY in headers
     for row in rows:
-        row_count += 1
-        day = row.get(_DATE_KEY, "")
-        if day:
-            days.add(day)
-        if len(sample) < max_rows:
-            sample.append(row)
-        for key in list(numeric):
-            cell = row.get(key, "")
-            if not cell.strip():
-                continue
-            value = parse_number(cell)
-            if value is None:
-                numeric.pop(key)
-                stats.pop(key, None)
-                continue
-            stats.setdefault(key, _Stat()).add(value, day)
-            if group_key is not None and key != group_key:
-                bucket = groups.setdefault(row.get(group_key, "") or "(blank)", {})
-                bucket[key] = bucket.get(key, 0.0) + value
-    numeric_cols = [h for h in headers if h in stats]
+        if check_package and row.get(_PACKAGE_KEY, "") != package_name:
+            acc.other_package += 1
+            continue
+        acc.add(row)
+    numeric_cols = [h for h in headers if h in acc.stats]
+    days = sorted({d for st in acc.stats.values() for d in st.by_day})
     result: dict[str, Any] = {
         "columns": headers,
         "numeric_columns": numeric_cols,
-        "row_count": row_count,
-        "date_range": [min(days), max(days)] if days else None,
-        "aggregates": {k: stats[k].as_dict() for k in numeric_cols},
-        "rows": sample,
-        "rows_truncated": row_count > len(sample),
+        "row_count": acc.row_count,
+        "rows_other_package": acc.other_package,
+        "date_range": [days[0], days[-1]] if days else None,
+        "aggregates": {k: acc.stats[k].as_dict() for k in numeric_cols},
+        "rows": acc.sample,
+        "rows_truncated": acc.row_count > len(acc.sample),
     }
     if group_key is not None:
-        order_key = next((k for k in numeric_cols if k != group_key), None)
-        ordered = sorted(
-            groups.items(),
-            key=lambda kv: -abs(kv[1].get(order_key, 0.0)) if order_key else 0.0,
-        )
-        result["group_by"] = group_key
-        result["groups"] = [
-            {group_key: name, **{k: round(v, 6) for k, v in vals.items() if k in stats}}
-            for name, vals in ordered[:max_groups]
-        ]
-        result["group_count"] = len(groups)
-        result["groups_truncated"] = len(groups) > max_groups
+        result.update(_group_result(acc, group_key, numeric_cols, max_groups))
     return result
+
+
+def _group_result(
+    acc: _StatsAcc, group_key: str, numeric_cols: list[str], max_groups: int
+) -> dict[str, Any]:
+    order_key = next((k for k in numeric_cols if k != group_key), None)
+    ordered = sorted(
+        acc.groups.items(),
+        key=lambda kv: -abs(kv[1].get(order_key, 0.0)) if order_key else 0.0,
+    )
+    return {
+        "group_by": group_key,
+        "groups": [
+            {group_key: name, **{k: round(v, 6) for k, v in vals.items() if k in acc.stats}}
+            for name, vals in ordered[:max_groups]
+        ],
+        "group_count": len(acc.groups),
+        "groups_truncated": len(acc.groups) > max_groups,
+    }
 
 
 def belongs_to_package(package_id: str, package_name: str) -> bool:
@@ -578,12 +620,12 @@ def summarize_financial(
         headers, rows = read_csv(text)
         require_columns(headers, cols, source=source)
         for row in rows:
+            pkg = row.get(pkg_key, "")
+            if package_name and not belongs_to_package(pkg, package_name):
+                continue
             amount = parse_number(row.get(amount_key))
             if amount is None:
                 rows_skipped += 1
-                continue
-            pkg = row.get(pkg_key, "")
-            if package_name and not belongs_to_package(pkg, package_name):
                 continue
             currency = row.get(currency_key) or "unknown"
             split = row.get(split_key) or "(blank)"

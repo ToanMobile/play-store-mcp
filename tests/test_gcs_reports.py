@@ -164,6 +164,9 @@ class FakeObjects:
         self.list_calls: list[dict[str, Any]] = []
         self.media_calls: list[dict[str, Any]] = []
         self.list_error: Exception | None = None
+        self.get_error: Exception | None = None
+        self.media_errors: list[Exception] = []
+        self.get_calls: list[dict[str, Any]] = []
         self.sizes: dict[str, str] = {}
 
     def list(self, **kw: Any) -> _Req:
@@ -193,8 +196,14 @@ class FakeObjects:
             body["nextPageToken"] = str(start + size)
         return _Req(body)
 
+    def get(self, **kw: Any) -> _Req:
+        self.get_calls.append(kw)
+        return _Req(self.get_error or {"name": kw["object"]})
+
     def get_media(self, **kw: Any) -> _Req:
         self.media_calls.append(kw)
+        if self.media_errors:
+            return _Req(self.media_errors.pop(0))
         return _Req(self.objects[kw["object"]])
 
 
@@ -348,8 +357,10 @@ def test_installs_summary_is_header_driven():
     assert "package_name" not in out["numeric_columns"]
     agg = out["aggregates"]
     assert agg["daily_device_installs"]["sum"] == 30
-    # Snapshots: the last day's value is what matters, per row.
-    assert agg["current_device_installs"]["last"] in (110, 52)
+    # Snapshots: the last day's total over every country, not one row.
+    assert agg["current_device_installs"]["last_day"] == "2026-07-02"
+    assert agg["current_device_installs"]["last_day_total"] == 162
+    assert agg["current_device_installs"]["first_day_total"] == 150
     assert agg["installs_on_active_devices"]["max"] == 95
     assert out["date_range"] == ["2026-07-01", "2026-07-02"]
     assert out["row_count"] == 4
@@ -471,9 +482,12 @@ def test_list_objects_stops_on_a_repeated_token():
     fake.list = MagicMock(
         return_value=_Req({"items": [{"name": "stats/a.csv"}], "nextPageToken": "same"})
     )
-    items, _ = client.list_objects(BUCKET, prefix="stats/", max_results=100)
+    items, truncated = client.list_objects(BUCKET, prefix="stats/", max_results=100)
     assert fake.list.call_count == 2
-    assert len(items) == 2
+    # The same object on a repeated page is not counted twice, and the
+    # listing is reported as possibly incomplete.
+    assert len(items) == 1
+    assert truncated is True
 
 
 def test_find_objects_uses_month_prefix_and_rejects_longer_packages():
@@ -565,11 +579,21 @@ def test_check_access_never_raises():
     assert "Global" in out["hint"]
     assert all("error" in d for d in out["directories"].values())
     fake.list_error = None
-    fake.objects[f"stats/installs/installs_{PKG}_202607_country.csv"] = b"x"
+    obj = f"stats/installs/installs_{PKG}_202607_country.csv"
+    fake.objects[obj] = b"x"
     out = client.check_access(BUCKET)
     assert out["ok"] is True
-    assert out["directories"]["stats/"] == {"readable": True, "has_objects": True}
-    assert out["directories"]["earnings/"] == {"readable": True, "has_objects": False}
+    assert out["directories"]["stats/"] == {"listable": True, "has_objects": True, "readable": True}
+    assert out["directories"]["earnings/"] == {"listable": True, "has_objects": False}
+    assert fake.get_calls == [{"bucket": BUCKET, "object": obj, "fields": "name"}]
+
+
+def test_check_access_reports_list_without_read_permission():
+    client, fake = _client({f"stats/installs/installs_{PKG}_202607_country.csv": b"x"})
+    fake.get_error = _http_error(403)
+    out = client.check_access(BUCKET)
+    assert out["directories"]["stats/"]["readable"] is False
+    assert "View app information" in out["directories"]["stats/"]["error"]
 
 
 # ---------------------------------------------------------------------------
@@ -740,3 +764,135 @@ def test_list_objects_bounds_empty_pages_that_keep_a_token():
     assert items == []
     assert truncated is True
     assert fake.list.call_count == gcs._MAX_PAGES
+
+
+# ---------------------------------------------------------------------------
+# Verify round 1 findings
+# ---------------------------------------------------------------------------
+
+SUBS_HEADER = (
+    "Date,Package Name,Product ID,Country,New Subscriptions,Canceled Subscriptions,"
+    "Active Subscriptions,Base Plan ID,Offer ID"
+)
+
+
+def _subs(pkg: str, product: str) -> bytes:
+    return _utf16(f"{SUBS_HEADER}\n2026-07-01,{pkg},{product},VN,3,1,20,monthly,\n")
+
+
+def test_subscriptions_of_a_sibling_package_are_not_read_as_ours():
+    # com.example.app_pro's product "gold" has the same name shape as
+    # com.example.app's product "pro_gold"; only the file's Package Name column
+    # tells them apart.
+    sibling = f"financial-stats/subscriptions/subscriptions_{PKG}_pro_gold_202607_country.csv"
+    ours = f"financial-stats/subscriptions/subscriptions_{PKG}_silver_202607_country.csv"
+    client, _ = _client({sibling: _subs(f"{PKG}_pro", "gold"), ours: _subs(PKG, "silver")})
+    found, _ = client.find_report_objects(BUCKET, "subscriptions", "2026-07", PKG)
+    flags = {i["product_id"]: i.get("package_ambiguous", False) for i in found}
+    assert flags == {"pro_gold": True, "silver": False}
+    out = client.stats_report(BUCKET, "subscriptions", PKG, "2026-07")
+    assert [o["object"] for o in out["objects"]] == [ours]
+    assert out["skipped_objects"] == [
+        {"object": sibling, "reason": "rows belong to another package"}
+    ]
+    assert out["objects"][0]["aggregates"]["active_subscriptions"]["sum"] == 20
+
+
+def test_rows_of_another_package_are_excluded_and_counted():
+    text = INSTALLS_CSV + f"\n2026-07-02,{PKG}.other,VN,999,9,9,9,9,9,9,9,9"
+    out = reports.summarize_stats(text, source="x", package_name=PKG)
+    assert out["rows_other_package"] == 1
+    assert out["aggregates"]["daily_device_installs"]["sum"] == 30
+
+
+def test_placeholder_cells_do_not_drop_a_numeric_column():
+    out = reports.summarize_stats(
+        "Date,N,Rate\n2026-07-01,5,10%\n2026-07-02,-,N/A\n2026-07-03,7,NA\n", source="x"
+    )
+    assert out["numeric_columns"] == ["n", "rate"]
+    assert out["aggregates"]["n"]["sum"] == 12
+    assert out["aggregates"]["rate"]["values"] == 1
+
+
+def test_stats_report_flags_objects_over_the_per_call_cap(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(f"{GCS}.MAX_OBJECTS_PER_REPORT", 2)
+    objects = {
+        f"financial-stats/subscriptions/subscriptions_{PKG}_p{i}_202607_country.csv": _subs(
+            PKG, f"p{i}"
+        )
+        for i in range(3)
+    }
+    client, fake = _client(objects)
+    out = client.stats_report(BUCKET, "subscriptions", PKG, "2026-07")
+    assert out["objects_truncated"] is True
+    assert len(out["objects"]) == 2
+    assert len(fake.media_calls) == 2
+
+
+def test_one_call_has_a_total_byte_budget(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(f"{GCS}.MAX_TOTAL_BYTES", 300)
+    body = _utf16(INSTALLS_CSV[:100])  # ~200 bytes each
+    objects = {
+        f"stats/installs/installs_{PKG}_202607_country.csv": body,
+        f"stats/installs/installs_{PKG}_202607_device.csv": body,
+    }
+    client, _ = _client(objects)
+    found, _ = client.find_report_objects(BUCKET, "installs", "2026-07", PKG)
+    with pytest.raises(gcs.GcsReportsError, match="budget for one call"):
+        list(client._iter_texts(BUCKET, found, archive=False))
+
+
+def test_zip_budget_is_shared_with_the_download(monkeypatch: pytest.MonkeyPatch):
+    data = _zip({"e.csv": b"0" * 4000})
+    monkeypatch.setattr(f"{GCS}.MAX_TOTAL_BYTES", len(data) + 1000)
+    client, _ = _client({"earnings/earnings_202607.zip": data})
+    found, _ = client.find_report_objects(BUCKET, "earnings", "2026-07", None)
+    with pytest.raises(gcs.GcsReportsError, match="expands past"):
+        list(client._iter_texts(BUCKET, found, archive=True))
+
+
+def test_financial_report_refuses_a_partial_set_of_files(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(f"{GCS}.MAX_OBJECTS_PER_REPORT", 1)
+    objects = {
+        "earnings/earnings_202607.zip": _zip({"a.csv": _utf16(EARNINGS_CSV)}),
+        "earnings/earnings_202607_adj.zip": _zip({"b.csv": _utf16(EARNINGS_CSV)}),
+    }
+    client, fake = _client(objects)
+    with pytest.raises(gcs.GcsReportsError, match="partial set"):
+        client.financial_report(BUCKET, "earnings", "2026-07")
+    assert fake.media_calls == []
+
+
+def test_rows_without_amount_count_only_the_requested_package():
+    text = "\n".join([EARNINGS_CSV, _earn(f"{PKG}.pro", "Charge", "USD", "")])
+    out = reports.summarize_financial("earnings", [("e.csv", text)], package_name=PKG)
+    assert out["rows_without_amount"] == 0
+    out = reports.summarize_financial("earnings", [("e.csv", text)], package_name=f"{PKG}.pro")
+    assert out["rows_without_amount"] == 1
+
+
+def test_replaced_generation_is_read_again_without_the_pin():
+    name = f"reviews/reviews_{PKG}_202607.csv"
+    client, fake = _client({name: b"new"})
+    fake.media_errors = [_http_error(404)]
+    assert client.download(BUCKET, {"name": name, "size": "3", "generation": "17"}) == b"new"
+    assert [c.get("generation") for c in fake.media_calls] == ["17", None]
+
+
+def test_object_read_404_does_not_blame_the_bucket_name():
+    name = f"reviews/reviews_{PKG}_202607.csv"
+    client, fake = _client({name: b"x"})
+    fake.media_errors = [_http_error(404)]
+    with pytest.raises(gcs.GcsReportsError, match="replaced or removed after it was listed"):
+        client.download(BUCKET, {"name": name, "size": "1"})
+
+
+async def test_report_tools_without_a_bucket_return_the_setup_message():
+    client = gcs.GcsReportsClient(credentials_json={"type": "service_account"})
+    with patch.object(server, "get_gcs_reports_client_from_context", return_value=client):
+        async with Client(server.mcp) as mcp_client:
+            for name, args in REPORT_TOOLS.items():
+                result = await mcp_client.call_tool(name, args, raise_on_error=False)
+                assert not result.is_error, (name, result.content)
+                dumped = json.dumps(result.structured_content)
+                assert "PLAY_STORE_GCS_BUCKET" in dumped, (name, dumped)

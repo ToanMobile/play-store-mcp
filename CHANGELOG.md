@@ -33,8 +33,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `com.a.app_pro`'s files and undocumented names are not guessed. A month
   with no file is reported as absent, never as zero.
 - Limits: downloads over 100 MB refused (listed size checked first, then the
-  body), zip archives capped at 20 members / 256 MB decompressed, listings
-  bounded to 50 pages, raw rows capped at 1000.
+  body), one call reads at most 256 MB downloaded plus decompressed, zip
+  archives capped at 20 members, listings bounded to 50 pages (a repeated
+  page token marks the listing truncated and never duplicates objects), raw
+  rows capped at 1000. Earnings/sales spread over too many files are refused
+  rather than totalled partially.
+- Stats rows of another package are left out (the file's Package Name is
+  checked, which matters for subscriptions where product ids and package
+  names can both contain "_"); "-" and "N/A" cells count as blank; per-day
+  totals give snapshot columns their real value across all countries.
+- `check_reports_access` checks both listing and reading (objects.get) per
+  directory; a file replaced between listing and reading is read again.
 - Parsing adapted from abd3lraouf-studios/google-play-console-mcp
   (Apache-2.0, notice in `LICENSES/`), modified to match the help page:
   earnings and sales are read from zip archives, earnings are filtered on

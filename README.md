@@ -396,7 +396,7 @@ these tools list and read that bucket with the `devstorage.read_only` scope.
 | `check_reports_access` | Is the bucket set and readable? Per-directory diagnosis; run first |
 | `list_report_objects` | Files for one report kind and month (size, updated, dimension, product id) |
 | `get_report_freshness` | Which reports exist for an app and month, last update, expected lag; missing = absent, not zero |
-| `get_stats_report` | installs, ratings, crashes, store_performance (traffic_source has Search term / UTM columns), subscriptions, retained_installers, buyers_7d: columns as in the file, sum/mean/min/max/first/last per numeric column, optional `group_by` |
+| `get_stats_report` | installs, ratings, crashes, store_performance (traffic_source has Search term / UTM columns), subscriptions, retained_installers, buyers_7d: columns as in the file; per numeric column sum/mean/min/max and first/last day totals; optional `group_by`; rows of other packages left out |
 | `get_review_history` | Any past month of reviews from the reviews export (the Reviews API only returns the last 7 days, text reviews only, 200 GET/hour) |
 | `get_financial_report` | Earnings (Amount (Merchant Currency) per currency and Transaction Type) or estimated sales (Charged Amount per Currency of Sale); per currency only, no buyer data |
 
@@ -408,8 +408,9 @@ not reach the bucket. Stats are posted within 3–7 days, earnings typically by
 the 5th of the following month. Object names, dimensions and column names
 follow Google's [help page](https://support.google.com/googleplay/android-developer/answer/6135870);
 objects are found by listing, so names the page does not document are never
-guessed. Downloads are capped at 100 MB and zip archives at 256 MB
-decompressed.
+guessed. Downloads are capped at 100 MB per file and 256 MB per call
+(downloaded plus decompressed); earnings/sales are never totalled from a
+partial set of files.
 
 ## 📋 Google Cloud Setup
 

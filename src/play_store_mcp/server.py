@@ -16,7 +16,7 @@ import sys
 from contextlib import asynccontextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import structlog
 import uvicorn
@@ -64,6 +64,9 @@ structlog.configure(
     wrapper_class=structlog.make_filtering_bound_logger(numeric_level),
     logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
 )
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 logger = structlog.get_logger(__name__)
 
 
@@ -4831,6 +4834,15 @@ def analytics_run_realtime_report(
 # =============================================================================
 
 
+def _report_errors(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run a bulk-report call; setup, permission and input problems come back
+    as {"error": ...} with the actionable message, not as a tool failure."""
+    try:
+        return call()
+    except PlayStoreClientError as e:
+        return {"error": str(e)}
+
+
 @mcp.tool(annotations=_READ_TOOL)
 def check_reports_access(bucket: str | None = None) -> dict[str, Any]:
     """Check that the Play reports bucket is configured and readable. Run this first.
@@ -4876,9 +4888,13 @@ def list_report_objects(
         bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
     """
     client = get_gcs_reports_client_from_context()
-    name = client.resolve_bucket(bucket)
-    found, truncated = client.find_report_objects(name, kind, month, package_name)
-    return {"bucket": name, "kind": kind, "objects": found, "truncated": truncated}
+
+    def _list() -> dict[str, Any]:
+        name = client.resolve_bucket(bucket)
+        found, truncated = client.find_report_objects(name, kind, month, package_name)
+        return {"bucket": name, "kind": kind, "objects": found, "truncated": truncated}
+
+    return _report_errors(_list)
 
 
 @mcp.tool(annotations=_READ_TOOL)
@@ -4897,7 +4913,8 @@ def get_report_freshness(
         month: Month as YYYY-MM
         bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
     """
-    return get_gcs_reports_client_from_context().freshness(bucket, package_name, month)
+    client = get_gcs_reports_client_from_context()
+    return _report_errors(lambda: client.freshness(bucket, package_name, month))
 
 
 @mcp.tool(annotations=_READ_TOOL)
@@ -4923,10 +4940,16 @@ def get_stats_report(
     (discontinued after August 2021).
 
     Columns are returned as the file has them (normalized to snake_case).
-    aggregates gives sum/mean/min/max/first/last per numeric column: use sum
-    for daily counts, last or mean for "Current"/"Total" snapshots, averages
-    and rates. group_by sums numeric columns per value of a column (e.g.
-    group_by="search_term" on store_performance traffic_source).
+    aggregates gives, per numeric column, the row-level sum/mean/min/max and
+    first_day_total / last_day_total (all rows of that day added up, e.g.
+    every country). Use sum for daily counts and last_day_total for
+    "Current"/"Total" snapshots; averages and rates cannot be added up, so
+    read them per row or per group. group_by sums numeric columns per value
+    of a column (e.g. group_by="search_term" on store_performance
+    traffic_source). Rows whose Package Name is another app are left out;
+    a subscriptions file that turns out to be a sibling app's (product ids
+    and package names can both contain "_") is listed in skipped_objects.
+    Setup and permission problems come back as {"error": ...}.
 
     Args:
         kind: Report kind (see above)
@@ -4940,15 +4963,18 @@ def get_stats_report(
         bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
     """
     max_rows = max(1, min(max_rows, 1000))
-    return get_gcs_reports_client_from_context().stats_report(
-        bucket,
-        kind,
-        package_name,
-        month,
-        dimension=dimension,
-        product_id=product_id,
-        group_by=group_by,
-        max_rows=max_rows,
+    client = get_gcs_reports_client_from_context()
+    return _report_errors(
+        lambda: client.stats_report(
+            bucket,
+            kind,
+            package_name,
+            month,
+            dimension=dimension,
+            product_id=product_id,
+            group_by=group_by,
+            max_rows=max_rows,
+        )
     )
 
 
@@ -4978,13 +5004,16 @@ def get_review_history(
         bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
     """
     max_rows = max(1, min(max_rows, 1000))
-    return get_gcs_reports_client_from_context().review_history(
-        bucket,
-        package_name,
-        month,
-        min_rating=min_rating,
-        max_rating=max_rating,
-        max_rows=max_rows,
+    client = get_gcs_reports_client_from_context()
+    return _report_errors(
+        lambda: client.review_history(
+            bucket,
+            package_name,
+            month,
+            min_rating=min_rating,
+            max_rating=max_rating,
+            max_rows=max_rows,
+        )
     )
 
 
@@ -5014,8 +5043,9 @@ def get_financial_report(
             whole account (then by_package breaks totals down per app)
         bucket: Bucket name; defaults to PLAY_STORE_GCS_BUCKET
     """
-    return get_gcs_reports_client_from_context().financial_report(
-        bucket, kind, month, package_name=package_name
+    client = get_gcs_reports_client_from_context()
+    return _report_errors(
+        lambda: client.financial_report(bucket, kind, month, package_name=package_name)
     )
 
 
