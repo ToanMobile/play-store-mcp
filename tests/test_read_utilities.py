@@ -10,9 +10,11 @@ import httplib2
 import pytest
 from fastmcp import Client, FastMCP
 from google.auth.exceptions import RefreshError
+from googleapiclient.discovery import build
 from googleapiclient.discovery_cache import get_static_doc
 
 import play_store_mcp.client as client_module
+import play_store_mcp.gcs_reports_client as gcs_module
 import play_store_mcp.reporting_client as reporting_module
 import play_store_mcp.server as server
 from tests.fake_transport import FakeHttp, publisher, reporting
@@ -159,6 +161,17 @@ def test_every_write_and_download_method_is_refused(api, document):
         ("users.list", {"parent": "developers/../applications"}, "Invalid value for parent"),
         ("users.list", {"parent": "applications/1"}, "Invalid parameters"),
         ("reviews.list", {"packageName": PKG, "maxResults": "many"}, "Invalid parameters"),
+        (
+            "edits.images.list",
+            {"packageName": PKG, "language": "en-US", "imageType": "bogus"},
+            "Invalid parameters",
+        ),
+        (
+            "edits.expansionfiles.get",
+            {"packageName": PKG, "apkVersionCode": "x", "expansionFileType": "main"},
+            "Invalid parameters",
+        ),
+        ("edits.tracks.get", {"packageName": PKG}, "Missing required parameter(s): track"),
     ],
 )
 def test_bad_input_is_refused_before_any_request(method, params, message):
@@ -479,6 +492,7 @@ def test_empty_text_is_an_error():
         ("Best reader ★", "emoji or symbol"),
         ("Fast!!", "repeated punctuation"),
         ("Line one\nline two", "line break"),
+        ("Fast reader\n", "line break"),
     ],
 )
 def test_short_description_style(text, warning):
@@ -538,3 +552,40 @@ async def test_new_tools_are_reads_and_work_in_read_only_mode(monkeypatch):
                 result = await mcp_client.call_tool(name, arguments)
                 assert "error" not in result.structured_content, name
     assert not any(path.endswith(":commit") for _, path in transport.requests)
+
+
+@pytest.mark.parametrize(
+    ("value", "warned"), [("", False), ("  ", False), (PKG, False), ("nodots", True)]
+)
+def test_only_an_invalid_default_package_is_warned_about(monkeypatch, value, warned):
+    from play_store_mcp import default_package
+
+    monkeypatch.setenv("PLAY_STORE_MCP_DEFAULT_PACKAGE", value)
+    with patch.object(default_package, "logger") as logger:
+        default_package.configured_package()
+    assert logger.warning.called is warned
+
+
+def test_doctor_sends_only_get_requests(monkeypatch, capsys):
+    from play_store_mcp import doctor as module
+
+    vitals_http = FakeHttp((200, {"apps": [{"packageName": PKG}]}))
+    play_http = FakeHttp((200, {"reviews": []}))
+    bucket_http = FakeHttp((200, {"items": [{"name": "stats/x.csv", "size": "1"}]}))
+    vitals = reporting_module.ReportingClient(credentials_json={"type": "service_account"})
+    vitals._service = reporting(vitals_http)
+    bucket = gcs_module.GcsReportsClient(credentials_json={"type": "service_account"})
+    bucket._service = build("storage", "v1", http=bucket_http, cache_discovery=False)
+    monkeypatch.setattr(
+        module,
+        "load_service_account_credentials",
+        lambda **_kw: MagicMock(spec_set=["service_account_email"]),
+    )
+    monkeypatch.setattr(module, "ReportingClient", lambda: vitals)
+    monkeypatch.setattr(module, "PlayStoreClient", lambda: _publisher_client(play_http))
+    monkeypatch.setattr(module, "GcsReportsClient", lambda: bucket)
+    code, report = _run_doctor(capsys, "--package", PKG, "--bucket", "pubsite_prod_rev_1")
+    assert code == 0, report
+    for transport in (vitals_http, play_http, bucket_http):
+        assert transport.methods
+        assert set(transport.methods) == {"GET"}

@@ -185,6 +185,8 @@ def call(client: Any, api: str, name: str, params: dict[str, Any]) -> dict[str, 
     temporary_edit: str | None = None
     try:
         if method.needs_edit and params.get("editId") is None:
+            # Let googleapiclient check the other values before an edit exists.
+            _build_request(client, method, {**params, "editId": "0"})
             temporary_edit = client._create_edit(params["packageName"])
             params = {**params, "editId": temporary_edit}
         response = client._execute(_build_request(client, method, params))

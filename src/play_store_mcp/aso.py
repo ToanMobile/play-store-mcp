@@ -108,7 +108,7 @@ _REPEATED_PUNCTUATION_RE = re.compile(r"[!?*~$%^&+<>_\\-]{2,}|\.{4,}|…")
 def _style_warnings(short_description: str) -> list[str]:
     """Departures from Google's style rules for the short description."""
     warnings = []
-    if len(short_description.splitlines()) > 1:
+    if short_description.splitlines() != [short_description]:
         warnings.append("short_description contains a line break")
     if any(unicodedata.category(ch) == "So" for ch in short_description):
         warnings.append("short_description contains an emoji or symbol")
