@@ -16,7 +16,10 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import googleapiclient
+import httplib2
 import pytest
+from fastmcp import Client
+from google.auth.exceptions import TransportError
 from googleapiclient.errors import HttpError
 
 import play_store_mcp.reporting_client as rc
@@ -134,6 +137,12 @@ def test_metric_set_specs_match_discovery(name):
     # Every rate set exposes the user-weighted variants Play thresholds use.
     weighted = [m for m in disc["metrics"] if m.endswith("UserWeighted")]
     assert set(weighted) <= set(spec.metrics)
+
+
+@pytest.mark.parametrize("name", sorted(_SCHEMA_STEMS))
+def test_user_cohort_support_matches_request_schema(name):
+    schema = _DISCOVERY["schemas"][f"{_SCHEMA_PREFIX}Query{_SCHEMA_STEMS[name]}MetricSetRequest"]
+    assert rc.METRIC_SETS[name].supports_user_cohort == ("userCohort" in schema["properties"])
 
 
 def test_every_discovery_metric_set_is_covered():
@@ -324,8 +333,8 @@ def test_hourly_default_metrics_drop_user_weighted():
 
 class _FrozenDateTime(datetime):
     @classmethod
-    def now(cls, tz=None):  # noqa: ARG003
-        return datetime(2026, 3, 10, 15, 30, tzinfo=UTC)
+    def now(cls, tz=None):
+        return datetime(2026, 3, 10, 15, 30, tzinfo=tz or UTC)
 
 
 @pytest.fixture
@@ -340,7 +349,14 @@ def _forbidden():
 
 
 @pytest.mark.parametrize(
-    "error", [_forbidden(), TimeoutError("read timed out"), OSError("tls eof"), TypeError("bad")]
+    "error",
+    [
+        _forbidden(),
+        TimeoutError("read timed out"),
+        OSError("tls eof"),
+        httplib2.ServerNotFoundError("dns"),
+        TransportError("token endpoint down"),
+    ],
 )
 @pytest.mark.usefixtures("frozen_now")
 def test_freshness_failure_falls_back_to_yesterday(error):
@@ -353,6 +369,78 @@ def test_freshness_failure_falls_back_to_yesterday(error):
         "endTime": {"year": 2026, "month": 3, "day": 9},
     }
     resource.query.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"freshnessInfo": {"freshnesses": None}},
+        {"freshnessInfo": []},
+        {"freshnessInfo": {"freshnesses": ["DAILY"]}},
+        {"freshnessInfo": {"freshnesses": [{"aggregationPeriod": "DAILY", "latestEndTime": "x"}]}},
+        {
+            "freshnessInfo": {
+                "freshnesses": [
+                    {"aggregationPeriod": "DAILY", "latestEndTime": {"year": 2026, "month": 1}}
+                ]
+            }
+        },
+        {
+            "freshnessInfo": {
+                "freshnesses": [
+                    {
+                        "aggregationPeriod": "DAILY",
+                        "latestEndTime": {"year": 2026, "month": 13, "day": 1},
+                    }
+                ]
+            }
+        },
+        {
+            "freshnessInfo": {
+                "freshnesses": [
+                    {
+                        "aggregationPeriod": "DAILY",
+                        "latestEndTime": {"year": "2026", "month": 1, "day": 1},
+                    }
+                ]
+            }
+        },
+        {"freshnessInfo": {"freshnesses": [{"aggregationPeriod": "HOURLY"}]}},
+    ],
+)
+@pytest.mark.usefixtures("frozen_now")
+def test_malformed_freshness_payload_falls_back(payload):
+    # A 200 response whose body is not shaped as documented must not abort
+    # the query: it gets the same fallback window as a failed lookup.
+    service, resource = _mock_service(freshness=payload)
+    out = _client(service).query_metric_set(PKG, "crashrate", days=2)
+    assert out["timelineSpec"]["endTime"] == {"year": 2026, "month": 3, "day": 9}
+    resource.query.assert_called_once()
+
+
+@pytest.mark.usefixtures("frozen_now")
+def test_malformed_hourly_freshness_falls_back_to_midnight():
+    service, _resource = _mock_service(
+        freshness={
+            "freshnessInfo": {
+                "freshnesses": [{"aggregationPeriod": "HOURLY", "latestEndTime": {"year": 2026}}]
+            }
+        }
+    )
+    out = _client(service).query_metric_set(PKG, "anrrate", days=1, aggregation_period="HOURLY")
+    assert out["timelineSpec"]["endTime"]["day"] == 10
+    assert out["timelineSpec"]["endTime"]["hours"] == 0
+
+
+def test_freshness_lookup_does_not_retry_server_errors():
+    service, resource = _mock_service()
+    resource.get.return_value.method = "GET"
+    resource.query.return_value.method = "POST"
+    client = _client(service)
+    with patch.object(rc, "_run_with_backoff", wraps=rc._run_with_backoff) as backoff:
+        client.query_metric_set(PKG, "crashrate")
+    flags = [c.kwargs["retry_server_errors"] for c in backoff.call_args_list]
+    assert flags == [False, True]  # freshness GET: no 5xx retry; query POST: retried
 
 
 @pytest.mark.usefixtures("frozen_now")
@@ -430,6 +518,45 @@ def test_pagination_stops_on_empty_page_with_token():
     out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
     assert resource.query.call_count == 2
     assert out["truncated"] is True
+
+
+def test_pagination_page_budget_is_bounded():
+    # A server that returns one row and a fresh token forever must not turn
+    # one tool call into thousands of requests.
+    pages = [{"rows": [{"metrics": []}], "nextPageToken": f"t{i}"} for i in range(50)]
+    service, resource = _mock_service(pages=pages)
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
+    # ceil(100 / 100_000) + 2 slack pages
+    assert resource.query.call_count == 3
+    assert out["truncated"] is True
+    assert "pages" in out["warning"]
+
+
+@pytest.mark.parametrize(
+    "error", [TimeoutError("slow"), OSError("reset"), httplib2.HttpLib2Error("bad status")]
+)
+def test_transport_error_on_first_page_becomes_client_error(error):
+    service, resource = _mock_service()
+    resource.query.return_value.execute.side_effect = error
+    with pytest.raises(PlayStoreClientError, match="query crashrate"):
+        _client(service).query_metric_set(PKG, "crashrate")
+
+
+def test_later_page_failure_keeps_collected_rows():
+    resp = MagicMock()
+    resp.status = 500
+    service, _resource = _mock_service(
+        pages=[
+            {"rows": [{"metrics": []}, {"metrics": []}], "nextPageToken": "p2"},
+            HttpError(resp=resp, content=b"boom"),
+        ]
+    )
+    with patch.object(rc, "_run_with_backoff", side_effect=lambda fn, **_: fn()):
+        out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
+    assert len(out["rows"]) == 2
+    assert out["truncated"] is True
+    assert out["nextPageToken"] == "p2"
+    assert "Stopped after 2" in out["warning"]
 
 
 def test_anomaly_pagination_stops_on_repeated_token():
@@ -521,6 +648,33 @@ def test_fetch_release_filter_options_and_search_apps():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("bad", ["com/evil", "", "com.example.app\n", "../x"])
+def test_list_anomalies_and_filter_options_reject_bad_package(bad):
+    service = MagicMock()
+    client = _client(service)
+    with pytest.raises(PlayStoreClientError):
+        client.list_anomalies(bad)
+    with pytest.raises(PlayStoreClientError):
+        client.fetch_release_filter_options(bad)
+    service.anomalies.assert_not_called()
+    service.apps.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [_forbidden(), OSError("reset")])
+def test_fetch_release_filter_options_wraps_errors(error):
+    service = MagicMock()
+    service.apps.return_value.fetchReleaseFilterOptions.return_value.execute.side_effect = error
+    with pytest.raises(PlayStoreClientError, match="release filter options"):
+        _client(service).fetch_release_filter_options(PKG)
+
+
+def test_list_anomalies_wraps_http_error():
+    service = MagicMock()
+    service.anomalies.return_value.list.return_value.execute.side_effect = _forbidden()
+    with pytest.raises(PlayStoreClientError, match="list anomalies"):
+        _client(service).list_anomalies(PKG)
+
+
 @pytest.fixture
 def fake_reporting():
     client = MagicMock()
@@ -546,6 +700,12 @@ def fake_reporting():
         ("get_error_counts", {"report_type": "anr"}, "errorcounts", {"reportType": "ANR"}),
         (
             "get_error_counts",
+            {"report_type": "non_fatal"},
+            "errorcounts",
+            {"reportType": "NON_FATAL"},
+        ),
+        (
+            "get_error_counts",
             {"report_type": "APPLICATION_NOT_RESPONDING"},
             "errorcounts",
             {"reportType": "ANR"},
@@ -563,6 +723,28 @@ def test_vitals_tools_route_to_metric_sets(
     assert (call.kwargs["filters"] or {}) == expected_filters
     assert out["packageName"] == PKG
     assert "truncated" in out
+
+
+@pytest.mark.parametrize(
+    ("tool", "method"),
+    [
+        ("get_crash_rate", "query_crash_rate"),
+        ("get_anr_rate", "query_anr_rate"),
+        ("get_wakelock_rate", "query_wakelock_rate"),
+        ("get_wakeup_rate", "query_wakeup_rate"),
+    ],
+)
+def test_legacy_rate_tools_report_truncation(tool, method):
+    client = MagicMock()
+    getattr(client, method).return_value = {
+        "rows": [],
+        "truncated": True,
+        "warning": "Stopped after 3 pages",
+    }
+    with patch.object(server, "get_reporting_client_from_context", return_value=client):
+        out = getattr(server, tool)(PKG)
+    assert out["truncated"] is True
+    assert out["warning"] == "Stopped after 3 pages"
 
 
 @pytest.mark.parametrize(
@@ -600,6 +782,38 @@ def test_new_vitals_tools_work_in_read_only_mode(monkeypatch, fake_reporting):
     assert server.list_vitals_anomalies(PKG)["totalAnomalies"] == 0
     assert server.list_reporting_apps()["apps"] == []
     assert server.get_release_filter_options(PKG) == {"tracks": []}
+
+
+async def test_new_vitals_tools_run_through_mcp_in_read_only_mode(monkeypatch, fake_reporting):
+    # Through the MCP protocol (not direct function calls), with READ_ONLY on:
+    # every new vitals tool still answers, while a write tool is refused.
+    monkeypatch.setattr(server, "READ_ONLY", True)
+    fake_reporting.list_anomalies.return_value = {"anomalies": [], "truncated": False}
+    fake_reporting.search_apps.return_value = {"apps": [], "truncated": False}
+    fake_reporting.fetch_release_filter_options.return_value = {"tracks": []}
+    calls = {
+        "query_vitals": {"package_name": PKG, "metric_set": "crashrate"},
+        "get_slow_start_rate": {"package_name": PKG},
+        "get_slow_rendering_rate": {"package_name": PKG},
+        "get_lmk_rate": {"package_name": PKG},
+        "get_error_counts": {"package_name": PKG},
+        "get_memory_usage": {"package_name": PKG},
+        "list_vitals_anomalies": {"package_name": PKG},
+        "list_reporting_apps": {},
+        "get_release_filter_options": {"package_name": PKG},
+    }
+    async with Client(server.mcp) as mcp_client:
+        for name, args in calls.items():
+            result = await mcp_client.call_tool(name, args, raise_on_error=False)
+            assert not result.is_error, (name, result.content)
+            assert "read-only" not in json.dumps(result.structured_content), name
+        blocked = await mcp_client.call_tool(
+            "reply_to_review",
+            {"package_name": PKG, "review_id": "r", "reply_text": "t"},
+            raise_on_error=False,
+        )
+    assert "read-only mode" in json.dumps(blocked.structured_content)
+    assert fake_reporting.query_metric_set.call_count == 6
 
 
 async def test_new_vitals_tools_are_annotated_read_only():

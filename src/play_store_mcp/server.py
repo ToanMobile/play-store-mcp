@@ -730,6 +730,7 @@ def get_crash_rate(
         "periodDays": days,
         "badBehaviorThreshold": {"userPerceivedCrashRate": 0.0109},
         "rows": rows,
+        **_truncation(raw),
     }
 
 
@@ -758,6 +759,7 @@ def get_anr_rate(
         "periodDays": days,
         "badBehaviorThreshold": {"userPerceivedAnrRate": 0.0047},
         "rows": rows,
+        **_truncation(raw),
     }
 
 
@@ -778,7 +780,7 @@ def get_wakelock_rate(
     client = get_reporting_client_from_context()
     raw = client.query_wakelock_rate(package_name, days, version_code or None)
     rows = _parse_reporting_rows(raw.get("rows", []))
-    return {"packageName": package_name, "periodDays": days, "rows": rows}
+    return {"packageName": package_name, "periodDays": days, "rows": rows, **_truncation(raw)}
 
 
 @mcp.tool(annotations=_READ_TOOL)
@@ -798,7 +800,15 @@ def get_wakeup_rate(
     client = get_reporting_client_from_context()
     raw = client.query_wakeup_rate(package_name, days, version_code or None)
     rows = _parse_reporting_rows(raw.get("rows", []))
-    return {"packageName": package_name, "periodDays": days, "rows": rows}
+    return {"packageName": package_name, "periodDays": days, "rows": rows, **_truncation(raw)}
+
+
+def _truncation(raw: dict[str, Any]) -> dict[str, Any]:
+    """``truncated`` (and ``warning``, if pagination stopped early) of a query."""
+    out: dict[str, Any] = {"truncated": bool(raw.get("truncated", False))}
+    if raw.get("warning"):
+        out["warning"] = raw["warning"]
+    return out
 
 
 def _vitals_result(package_name: str, days: int, raw: dict[str, Any]) -> dict[str, Any]:
@@ -812,7 +822,7 @@ def _vitals_result(package_name: str, days: int, raw: dict[str, Any]) -> dict[st
         "dimensions": raw.get("dimensions"),
         "timelineSpec": raw.get("timelineSpec"),
         "rowCount": len(rows),
-        "truncated": raw.get("truncated", False),
+        **_truncation(raw),
         "rows": rows,
     }
 

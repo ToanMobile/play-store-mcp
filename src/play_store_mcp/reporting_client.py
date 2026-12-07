@@ -15,11 +15,13 @@ from __future__ import annotations
 import os
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import httplib2
 import structlog
+from google.auth.exceptions import GoogleAuthError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
@@ -34,6 +36,16 @@ if TYPE_CHECKING:
     )
 
 logger = structlog.get_logger(__name__)
+
+# Failures of an API call that are not HttpError: socket/TLS/timeouts
+# (OSError), httplib2 protocol errors and token refresh/transport errors.
+_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    httplib2.HttpLib2Error,
+    GoogleAuthError,
+)
+# Bound on pages fetched beyond what ``limit`` needs at full page size.
+_EXTRA_PAGES = 2
 
 REPORTING_SCOPES = ["https://www.googleapis.com/auth/playdeveloperreporting"]
 
@@ -345,6 +357,59 @@ def _validate_query(
     return spec, chosen_metrics, chosen_dims, period, build_filter(all_filters, allowed_dims)
 
 
+@dataclass
+class _Pages:
+    """What ``ReportingClient._paginate`` collected and why it stopped."""
+
+    items: list[dict[str, Any]] = field(default_factory=list)
+    next_token: str | None = None
+    warning: str | None = None
+
+    def status(self, limit: int) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "truncated": bool(self.next_token) or len(self.items) > limit or bool(self.warning)
+        }
+        if self.warning:
+            out["warning"] = self.warning
+        return out
+
+
+def _parse_freshness(
+    info: Any, aggregation_period: str
+) -> tuple[datetime, dict[str, str] | None] | None:
+    """Parse the ``latestEndTime`` for one period from a metric set ``get``.
+
+    Returns (end as an aware UTC-labelled datetime, the response's timeZone
+    if well formed) or None if the period is missing or the payload is not
+    shaped as documented. Proto3 JSON omits zero ints, so a midnight
+    ``latestEndTime`` arrives without ``hours``.
+    """
+    fresh_info = info.get("freshnessInfo") if isinstance(info, dict) else None
+    entries = fresh_info.get("freshnesses") if isinstance(fresh_info, dict) else None
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("aggregationPeriod") != aggregation_period:
+            continue
+        end = entry.get("latestEndTime")
+        if not isinstance(end, dict):
+            return None
+        parts: list[int] = []
+        for key in ("year", "month", "day", "hours"):
+            value = end.get(key, 0 if key == "hours" else None)
+            if not isinstance(value, int) or isinstance(value, bool):
+                return None
+            parts.append(value)
+        try:
+            when = datetime(parts[0], parts[1], parts[2], parts[3], tzinfo=UTC)
+        except ValueError:
+            return None
+        tz = end.get("timeZone")
+        tz_ok = isinstance(tz, dict) and isinstance(tz.get("id"), str)
+        return when, (cast("dict[str, str]", tz) if tz_ok else None)
+    return None
+
+
 class ReportingClient:
     """Client for the Google Play Developer Reporting API (Android Vitals)."""
 
@@ -388,11 +453,12 @@ class ReportingClient:
             self._logger.exception("Failed to initialize Reporting API client", error=str(e))
             raise PlayStoreClientError(f"Failed to initialize Reporting API client: {e}") from e
 
-    def _execute(self, request: Any) -> dict[str, Any]:
-        method = (getattr(request, "method", "") or "").upper()
-        # vitals *.query endpoints are POST but read-only and idempotent, so
-        # they are safe to retry on 5xx like a GET.
-        retry_server_errors = method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE", "POST")
+    def _execute(self, request: Any, *, retry_server_errors: bool | None = None) -> dict[str, Any]:
+        if retry_server_errors is None:
+            method = (getattr(request, "method", "") or "").upper()
+            # vitals *.query endpoints are POST but read-only and idempotent,
+            # so they are safe to retry on 5xx like a GET.
+            retry_server_errors = method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE", "POST")
 
         def _locked_execute() -> Any:
             with self._http_lock:
@@ -416,44 +482,38 @@ class ReportingClient:
 
     def _latest_end_time(
         self, resource: Any, name: str, aggregation_period: str
-    ) -> dict[str, Any] | None:
-        """Return the metric set's ``latestEndTime`` for the period, if available.
+    ) -> tuple[datetime, dict[str, str] | None] | None:
+        """Return the metric set's freshness end for the period, if usable.
 
         Data freshness differs per metric set (slow start / memory can lag more
         than crash/ANR); querying past it returns 400, so ask the API instead of
-        assuming "yesterday".
+        assuming "yesterday". Best effort: any HTTP or transport failure, or a
+        response that does not parse, returns None and the caller uses the
+        conservative fallback window. 5xx are not retried here, so an outage
+        costs one backoff (on the query), not two.
         """
         try:
-            info = self._execute(resource.get(name=name))
-        except Exception as e:  # noqa: BLE001 — any failure here must fall back, not abort
-            # HttpError, transport errors (timeouts, TLS, OSError) or a request
-            # that cannot be built: the query itself can still succeed with
-            # the conservative fallback window.
+            info = self._execute(resource.get(name=name), retry_server_errors=False)
+        except (HttpError, *_TRANSPORT_ERRORS) as e:
             self._logger.warning("Freshness lookup failed; falling back", name=name, error=str(e))
             return None
-        for fresh in (info.get("freshnessInfo") or {}).get("freshnesses", []):
-            if fresh.get("aggregationPeriod") == aggregation_period and fresh.get("latestEndTime"):
-                return cast("dict[str, Any]", fresh["latestEndTime"])
-        return None
+        parsed = _parse_freshness(info, aggregation_period)
+        if parsed is None:
+            self._logger.warning("Freshness response unusable; falling back", name=name)
+        return parsed
 
     @staticmethod
     def _timeline(
-        end_time: dict[str, Any] | None, days: int, aggregation_period: str
+        freshness: tuple[datetime, dict[str, str] | None] | None,
+        days: int,
+        aggregation_period: str,
     ) -> dict[str, Any]:
         if aggregation_period == "HOURLY":
-            if end_time:
-                # Proto3 JSON omits zero ints, so a midnight latestEndTime
-                # arrives without "hours". The query endpoint caps endTime one
-                # hour below the advertised HOURLY latestEndTime (live: get
-                # says 04:00, query rejects anything after 03:00), so stay one
-                # hour behind it.
-                end = datetime(
-                    end_time["year"],
-                    end_time["month"],
-                    end_time["day"],
-                    end_time.get("hours", 0),
-                    tzinfo=UTC,
-                ) - timedelta(hours=1)
+            if freshness:
+                # The query endpoint caps endTime one hour below the
+                # advertised HOURLY latestEndTime (live: get says 04:00, query
+                # rejects anything after 03:00), so stay one hour behind it.
+                end = freshness[0] - timedelta(hours=1)
             else:
                 # No freshness: end the window at the end of yesterday (UTC).
                 end = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -464,18 +524,15 @@ class ReportingClient:
                 "startTime": {**_date_parts(start), "hours": start.hour, "timeZone": tz},
                 "endTime": {**_date_parts(end), "hours": end.hour, "timeZone": tz},
             }
-        if end_time:
-            end = datetime(end_time["year"], end_time["month"], end_time["day"], tzinfo=UTC)
-        else:
-            # Vitals data lags ~1 day; using today as endTime returns 400.
-            end = datetime.now(UTC) - timedelta(days=1)
+        # Without freshness: vitals data lags ~1 day; endTime today returns 400.
+        end = freshness[0] if freshness else datetime.now(UTC) - timedelta(days=1)
         start = end - timedelta(days=days)
         spec: dict[str, Any] = {
             "aggregationPeriod": "DAILY",
             "startTime": _date_parts(start),
             "endTime": _date_parts(end),
         }
-        tz_daily = (end_time or {}).get("timeZone")
+        tz_daily = freshness[1] if freshness else None
         if tz_daily:
             spec["startTime"]["timeZone"] = tz_daily
             spec["endTime"]["timeZone"] = tz_daily
@@ -488,32 +545,46 @@ class ReportingClient:
         limit: int,
         page_cap: int,
         what: str,
-    ) -> tuple[list[dict[str, Any]], str | None]:
+    ) -> _Pages:
         """Collect ``key`` items across pages until ``limit`` or no more pages.
 
-        Stops (and returns the outstanding token, so callers report
-        ``truncated``) if a page adds nothing or a token repeats, so a
-        misbehaving server cannot keep a tool call looping forever.
+        Stops early, keeping what it has and the outstanding token (so callers
+        report ``truncated``), if a page adds nothing, a token repeats, the
+        page budget (enough full pages for ``limit`` plus a little slack) is
+        spent, or a later page fails. A failure on the first page raises
+        PlayStoreClientError, for HTTP and transport errors alike.
         """
-        items: list[dict[str, Any]] = []
+        pages = _Pages()
         token: str | None = None
         seen: set[str] = set()
-        while True:
+        max_pages = -(-limit // page_cap) + _EXTRA_PAGES
+        for _ in range(max_pages):
             try:
-                resp = self._execute(fetch(min(limit - len(items), page_cap), token))
-            except HttpError as e:
-                self._logger.exception(f"{what} failed", error=str(e))
-                raise PlayStoreClientError(f"Failed to {what}: {e.reason}") from e
-            page = resp.get(key, [])
-            items.extend(page)
+                resp = self._execute(fetch(min(limit - len(pages.items), page_cap), token))
+            except (HttpError, *_TRANSPORT_ERRORS) as e:
+                reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
+                if not pages.items:
+                    self._logger.exception(f"{what} failed", error=str(e))
+                    raise PlayStoreClientError(f"Failed to {what}: {reason}") from e
+                self._logger.warning(f"{what}: later page failed; partial result", error=str(e))
+                pages.next_token = token
+                pages.warning = f"Stopped after {len(pages.items)} items: {reason}"
+                return pages
+            page = resp.get(key) or []
+            pages.items.extend(page)
             next_token: str | None = resp.get("nextPageToken") or None
-            if not next_token or len(items) >= limit:
-                return items, next_token
+            pages.next_token = next_token
+            if not next_token or len(pages.items) >= limit:
+                return pages
             if not page or next_token in seen:
                 self._logger.warning("Pagination made no progress; stopping", what=what)
-                return items, next_token
+                pages.warning = "Stopped: the API returned no new rows for a page token"
+                return pages
             seen.add(next_token)
             token = next_token
+        self._logger.warning("Pagination page budget spent; stopping", what=what)
+        pages.warning = f"Stopped after {max_pages} pages"
+        return pages
 
     def query_metric_set(
         self,
@@ -573,18 +644,17 @@ class ReportingClient:
                 page_body["pageToken"] = token
             return resource.query(name=name, body=page_body)
 
-        rows, token = self._paginate(
+        pages = self._paginate(
             _fetch, "rows", max_rows, MAX_QUERY_PAGE_SIZE, f"query {metric_set}"
         )
-
         return {
             "metricSet": metric_set,
             "metrics": chosen_metrics,
             "dimensions": chosen_dims,
             "timelineSpec": timeline,
-            "rows": rows[:max_rows],
-            "truncated": bool(token) or len(rows) > max_rows,
-            "nextPageToken": token,
+            "rows": pages.items[:max_rows],
+            "nextPageToken": pages.next_token,
+            **pages.status(max_rows),
         }
 
     def _query_metric_set(
@@ -675,13 +745,10 @@ class ReportingClient:
                 page_kwargs["pageToken"] = token
             return service.anomalies().list(**page_kwargs)
 
-        anomalies, token = self._paginate(
+        pages = self._paginate(
             _fetch, "anomalies", max_results, MAX_ANOMALY_PAGE_SIZE, "list anomalies"
         )
-        return {
-            "anomalies": anomalies[:max_results],
-            "truncated": bool(token) or len(anomalies) > max_results,
-        }
+        return {"anomalies": pages.items[:max_results], **pages.status(max_results)}
 
     def search_apps(self, max_results: int = 100) -> dict[str, Any]:
         """List apps the service account can read in the Reporting API (apps.search)."""
@@ -694,8 +761,8 @@ class ReportingClient:
                 page_kwargs["pageToken"] = token
             return service.apps().search(**page_kwargs)
 
-        apps, token = self._paginate(_fetch, "apps", max_results, 1000, "search apps")
-        return {"apps": apps[:max_results], "truncated": bool(token) or len(apps) > max_results}
+        pages = self._paginate(_fetch, "apps", max_results, 1000, "search apps")
+        return {"apps": pages.items[:max_results], **pages.status(max_results)}
 
     def fetch_release_filter_options(self, package_name: str) -> dict[str, Any]:
         """Return tracks/releases/version codes usable as vitals filters."""
@@ -705,9 +772,10 @@ class ReportingClient:
             return self._execute(
                 service.apps().fetchReleaseFilterOptions(name=f"apps/{package_name}")
             )
-        except HttpError as e:
+        except (HttpError, *_TRANSPORT_ERRORS) as e:
+            reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
             self._logger.exception("fetchReleaseFilterOptions failed", error=str(e))
-            raise PlayStoreClientError(f"Failed to fetch release filter options: {e.reason}") from e
+            raise PlayStoreClientError(f"Failed to fetch release filter options: {reason}") from e
 
     def search_error_issues(
         self,

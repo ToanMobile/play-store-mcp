@@ -40,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cohorts) are validated before any API call, and filter values are
   restricted to a safe character set before being placed in the AIP-160
   filter expression.
+- Vitals queries no longer abort when the freshness lookup fails or returns
+  a malformed body: they fall back to a safe window (DAILY: yesterday;
+  HOURLY: 00:00 UTC today). The lookup does not retry 5xx.
+- Pagination is bounded (no-progress and repeated-token guards, a page
+  budget), transport errors become clear tool errors, and a failure after
+  the first page returns the rows already fetched with `truncated: true` and
+  a `warning`. The legacy `get_*_rate` tools now report `truncated` too.
 
 ### Security (fork)
 - HTTP transports (`sse`/`streamable-http`) support bearer-token auth via
