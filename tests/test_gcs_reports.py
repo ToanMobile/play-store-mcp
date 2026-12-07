@@ -896,3 +896,61 @@ async def test_report_tools_without_a_bucket_return_the_setup_message():
                 assert not result.is_error, (name, result.content)
                 dumped = json.dumps(result.structured_content)
                 assert "PLAY_STORE_GCS_BUCKET" in dumped, (name, dumped)
+
+
+# ---------------------------------------------------------------------------
+# Verify round 2 findings
+# ---------------------------------------------------------------------------
+
+
+def test_corrupt_zip_member_is_a_clean_error():
+    data = bytearray(_zip({"e.csv": b"Date,N\n" + b"2026-07-01,1\n" * 2000}))
+    start = 30 + len("e.csv")  # local header + name: the deflate stream follows
+    data[start : start + 40] = b"\xff" * 40
+    with pytest.raises(reports.ReportError, match=r"Could not read zip member|valid zip"):
+        reports.extract_csv_from_zip(bytes(data))
+
+
+def _endless_empty_pages(fake: FakeObjects) -> None:
+    counter = iter(range(10_000))
+    fake.list = MagicMock(side_effect=lambda **_: _Req({"nextPageToken": str(next(counter))}))
+
+
+def test_incomplete_listing_is_not_reported_as_absent():
+    client, fake = _client({})
+    _endless_empty_pages(fake)
+    out = client.stats_report(BUCKET, "installs", PKG, "2026-07")
+    assert out["absent"] is None
+    assert out["listing_incomplete"] is True
+    reviews = client.review_history(BUCKET, PKG, "2026-07")
+    assert reviews["listing_incomplete"] is True
+    fresh = client.freshness(BUCKET, PKG, "2026-07")["reports"]
+    assert all(e.get("absent") is None for e in fresh.values())
+    money = client.financial_report(BUCKET, "earnings", "2026-07")
+    assert money["listing_incomplete"] is True
+    assert "totals_by_currency" not in money
+
+
+def test_header_or_rotated_credentials_win_over_the_ambient_key_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ambient = tmp_path / "ambient.json"
+    ambient.write_text(json.dumps({"type": "service_account", "client_email": "ambient@x"}))
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(ambient))
+    tenant = {"type": "service_account", "client_email": "tenant@x"}
+    client = gcs.GcsReportsClient(credentials_json=tenant)
+    with (
+        patch(
+            "play_store_mcp.credentials.service_account.Credentials.from_service_account_info"
+        ) as from_info,
+        patch(f"{GCS}.build"),
+    ):
+        client._get_service()
+    assert from_info.call_args.args[0] == tenant
+
+
+def test_report_tools_are_not_write_tools():
+    from tests.test_read_only import WRITE_TOOLS
+
+    writes = {t[0] if isinstance(t, tuple) else t for t in WRITE_TOOLS}
+    assert writes.isdisjoint(REPORT_TOOLS)

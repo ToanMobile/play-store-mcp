@@ -27,6 +27,7 @@ import io
 import math
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
@@ -364,7 +365,14 @@ def extract_csv_from_zip(data: bytes, max_bytes: int | None = None) -> list[tupl
                 with archive.open(info) as member:
                     # Read one byte past the budget: the declared size can lie.
                     chunk = member.read(budget + 1)
-            except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as exc:
+            except (
+                zipfile.BadZipFile,
+                zlib.error,
+                EOFError,
+                NotImplementedError,
+                RuntimeError,
+                OSError,
+            ) as exc:
                 raise ReportError(
                     f"Could not read zip member {info.filename[:80]!r}: {exc}"
                 ) from None

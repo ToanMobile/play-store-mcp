@@ -124,6 +124,17 @@ def _size(item: dict[str, Any]) -> int | None:
         return None
 
 
+def _missing(truncated: bool, what: str = "report") -> dict[str, Any]:
+    """No matching object: absent only if the listing was complete."""
+    if truncated:
+        return {
+            "absent": None,
+            "listing_incomplete": True,
+            "note": f"The bucket listing did not finish, so whether this {what} exists is unknown.",
+        }
+    return {"absent": True, "note": f"No {what} object exists for this month."}
+
+
 def _stats_base(
     bucket: str, kind: str, package_name: str, ym: str, found: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -402,7 +413,7 @@ class GcsReportsClient:
                 }
             )
             if not found:
-                entry["absent"] = True
+                entry.update(_missing(truncated))
             out[kind] = entry
         return {"bucket": name, "package_name": package_name, "month": ym, "reports": out}
 
@@ -483,7 +494,7 @@ class GcsReportsClient:
         available = base["available_dimensions"]
         products = base.get("available_product_ids", [])
         if not found:
-            return {**base, "absent": True, "note": "No report object exists for this month."}
+            return {**base, **_missing(truncated)}
         if dimension is None:
             if len(available) != 1:
                 return {
@@ -528,10 +539,10 @@ class GcsReportsClient:
         """Reviews of one month from the reviews export."""
         name = self.resolve_bucket(bucket)
         ym = _month(month)
-        found, _ = self.find_report_objects(name, "reviews", ym, package_name)
+        found, truncated = self.find_report_objects(name, "reviews", ym, package_name)
         base = {"bucket": name, "package_name": package_name, "month": ym}
         if not found:
-            return {**base, "absent": True, "note": "No reviews export exists for this month."}
+            return {**base, **_missing(truncated, "reviews export")}
         source, text = next(self._iter_texts(name, found[:1], archive=False))
         try:
             summary = reports.summarize_reviews(
@@ -560,7 +571,7 @@ class GcsReportsClient:
             "expected": reports.expected_availability(kind, ym, today_utc()),
         }
         if not found:
-            return {**base, "absent": True, "note": "No report object exists for this month."}
+            return {**base, **_missing(truncated)}
         if truncated or len(found) > MAX_OBJECTS_PER_REPORT:
             # Partial money totals look like real ones: refuse instead.
             raise GcsReportsError(
