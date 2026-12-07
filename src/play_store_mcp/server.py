@@ -1100,11 +1100,13 @@ def list_vitals_anomalies(
         days: Only anomalies active in the last N days (default 30; 0 = all)
         max_results: Max anomalies to return (default 50, max 1000)
     """
+    # Same clamp as the client, so periodDays states the window queried.
+    period = max(1, min(days, 365)) if days else None
     client = get_reporting_client_from_context()
-    raw = client.list_anomalies(package_name, days=days or None, max_results=max_results)
+    raw = client.list_anomalies(package_name, days=period, max_results=max_results)
     return {
         "packageName": package_name,
-        "periodDays": days or None,
+        "periodDays": period,
         "anomalies": raw["anomalies"],
         "totalAnomalies": len(raw["anomalies"]),
         **_truncation(raw),

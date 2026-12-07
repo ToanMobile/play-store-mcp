@@ -400,10 +400,10 @@ def _split_page(resp: Any, key: str) -> tuple[list[dict[str, Any]], str | None]:
         page = []
     if not isinstance(page, list) or not all(isinstance(i, dict) for i in page):
         raise _MalformedPageError(f"malformed response: {key!r} is not a list of objects")
-    token = resp.get("nextPageToken") or None
+    token = resp.get("nextPageToken")
     if token is not None and not isinstance(token, str):
         raise _MalformedPageError("malformed response: nextPageToken is not a string")
-    return page, token
+    return page, token or None
 
 
 @dataclass

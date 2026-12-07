@@ -664,7 +664,7 @@ def test_malformed_first_page_becomes_client_error(body):
         _client(service).query_metric_set(PKG, "crashrate")
 
 
-@pytest.mark.parametrize("token", [{"a": 1}, ["t"], 7])
+@pytest.mark.parametrize("token", [{"a": 1}, ["t"], 7, 0, [], {}, False])
 def test_non_string_page_token_is_malformed(token):
     service, _resource = _mock_service(pages=[{"rows": [{"metrics": []}], "nextPageToken": token}])
     with pytest.raises(PlayStoreClientError, match="nextPageToken is not a string"):
@@ -920,6 +920,16 @@ def test_vitals_summary_reports_partial_data():
         out = server.get_vitals_summary(PKG)
     assert out["truncated"] is False
     assert "warning" not in out
+
+
+@pytest.mark.parametrize(("days", "period"), [(-5, 1), (0, None), (30, 30), (999, 365)])
+def test_list_vitals_anomalies_reports_the_clamped_window(days, period):
+    client = MagicMock()
+    client.list_anomalies.return_value = {"anomalies": [], "truncated": False}
+    with patch.object(server, "get_reporting_client_from_context", return_value=client):
+        out = server.list_vitals_anomalies(PKG, days=days)
+    assert out["periodDays"] == period
+    assert client.list_anomalies.call_args.kwargs["days"] == period
 
 
 def test_list_vitals_anomalies_reports_truncation_warning():
