@@ -16,7 +16,7 @@ import structlog
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from play_store_mcp.client import PlayStoreClientError, _run_with_backoff
+from play_store_mcp.client import PlayStoreClientError, _execute_once, _run_with_backoff
 from play_store_mcp.credentials import load_service_account_credentials
 
 if TYPE_CHECKING:
@@ -78,7 +78,7 @@ class AnalyticsDataClient:
 
         def _locked_execute() -> Any:
             with self._http_lock:
-                return request.execute()
+                return _execute_once(request)
 
         # googleapiclient's execute() returns the decoded JSON body (a dict);
         # the retry helper is untyped, so pin the type here once for every caller.

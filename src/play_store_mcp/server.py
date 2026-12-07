@@ -28,6 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from play_store_mcp import failure_log
 from play_store_mcp.analytics_client import AnalyticsDataClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
@@ -44,6 +45,7 @@ from play_store_mcp.reporting_client import (
     ReportingClient,
     _parse_reporting_rows,
 )
+from play_store_mcp.text_safety import UNTRUSTED_CONTENT_NOTE
 
 # Configure structured logging to stderr (stdout is reserved for MCP JSON-RPC)
 log_level = os.environ.get("PLAY_STORE_MCP_LOG_LEVEL", "INFO")
@@ -424,6 +426,7 @@ mcp = FastMCP(
     lifespan=lifespan,
     transforms=_build_transforms(),
 )
+mcp.add_middleware(failure_log.FailureLogMiddleware())
 
 
 # =============================================================================
@@ -784,7 +787,7 @@ def get_reviews(
     max_stars: int | None = None,
     version_code: int | None = None,
     unreplied_only: bool = False,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     """Get recent reviews for an app.
 
     Limits of the Google Play Reviews API (reviews.list): only reviews created
@@ -807,7 +810,9 @@ def get_reviews(
         unreplied_only: Only reviews without a developer reply
 
     Returns:
-        List of reviews with ratings, comments, and author info
+        {"reviews", "count", "truncated", "untrusted_content_note"}. truncated
+        is true when more reviews may exist; "warning" then says why paging
+        stopped early, if it did.
     """
     client = get_client_from_context()
 
@@ -821,7 +826,15 @@ def get_reviews(
         unreplied_only=unreplied_only,
     )
 
-    return [review.model_dump() for review in reviews]
+    result: dict[str, Any] = {
+        "reviews": [review.model_dump() for review in reviews],
+        "count": len(reviews),
+        "truncated": reviews.truncated,
+        "untrusted_content_note": UNTRUSTED_CONTENT_NOTE,
+    }
+    if reviews.warning:
+        result["warning"] = reviews.warning
+    return result
 
 
 @mcp.tool(annotations=_WRITE_TOOL)
@@ -1606,7 +1619,7 @@ def get_review(
         translation_language=translation_language,
     )
 
-    return review.model_dump()
+    return {**review.model_dump(), "untrusted_content_note": UNTRUSTED_CONTENT_NOTE}
 
 
 # =============================================================================
@@ -5014,13 +5027,16 @@ def get_review_history(
     max_rows = max(1, min(max_rows, 1000))
     client = get_gcs_reports_client_from_context()
     return _report_errors(
-        lambda: client.review_history(
-            bucket,
-            package_name,
-            month,
-            min_rating=min_rating,
-            max_rating=max_rating,
-            max_rows=max_rows,
+        lambda: (
+            client.review_history(
+                bucket,
+                package_name,
+                month,
+                min_rating=min_rating,
+                max_rating=max_rating,
+                max_rows=max_rows,
+            )
+            | {"untrusted_content_note": UNTRUSTED_CONTENT_NOTE}
         )
     )
 

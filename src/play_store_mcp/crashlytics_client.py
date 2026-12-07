@@ -12,7 +12,7 @@ import structlog
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from play_store_mcp.client import PlayStoreClientError, _run_with_backoff
+from play_store_mcp.client import PlayStoreClientError, _execute_once, _run_with_backoff
 from play_store_mcp.credentials import load_service_account_credentials
 
 logger = structlog.get_logger(__name__)
@@ -177,13 +177,16 @@ class CrashlyticsClient:
     def _execute(self, request: Any) -> Any:
         def _locked_execute() -> Any:
             with self._http_lock:
-                return request.execute()
+                return _execute_once(request)
 
         # The patch is idempotent, but the Crashlytics API answers a valid-looking
         # yet unknown issue ID with 500 INTERNAL. Retrying that just burns the
         # whole backoff before reporting a failure that will never succeed, so
-        # fail fast on server errors and let 429s still be retried.
-        return _run_with_backoff(_locked_execute, retry_server_errors=False)
+        # fail fast on server errors and let 429s and dropped connections (every
+        # request here is a GET or an idempotent patch) still be retried.
+        return _run_with_backoff(
+            _locked_execute, retry_server_errors=False, retry_connection_errors=True
+        )
 
     def list_issues(
         self,

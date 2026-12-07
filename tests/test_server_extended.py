@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import play_store_mcp.client as client_module
 from play_store_mcp.client import PlayStoreClient, PlayStoreClientError
 from play_store_mcp.models import (
     AppDetails,
@@ -339,15 +340,17 @@ class TestReviewsTools:
 
     def test_get_reviews(self, mock_client: MagicMock) -> None:
         """Test get_reviews tool."""
-        mock_client.get_reviews.return_value = [
-            Review(
-                review_id="r1",
-                author_name="User",
-                star_rating=5,
-                comment="Great!",
-                language="en",
-            )
-        ]
+        mock_client.get_reviews.return_value = client_module.ReviewList(
+            [
+                Review(
+                    review_id="r1",
+                    author_name="User",
+                    star_rating=5,
+                    comment="Great!",
+                    language="en",
+                )
+            ]
+        )
 
         result = get_reviews("com.example.app")
 
@@ -360,16 +363,18 @@ class TestReviewsTools:
             version_code=None,
             unreplied_only=False,
         )
-        assert len(result) == 1
-        assert result[0]["star_rating"] == 5
+        assert result["count"] == 1
+        assert result["truncated"] is False
+        assert "warning" not in result
+        assert result["reviews"][0]["star_rating"] == 5
 
     def test_get_reviews_with_options(self, mock_client: MagicMock) -> None:
         """Test get_reviews with max_results and translation."""
-        mock_client.get_reviews.return_value = []
+        mock_client.get_reviews.return_value = client_module.ReviewList()
 
         result = get_reviews("com.example.app", max_results=10, translation_language="es")
 
-        assert result == []
+        assert result["reviews"] == []
         mock_client.get_reviews.assert_called_once_with(
             package_name="com.example.app",
             max_results=10,
@@ -382,7 +387,7 @@ class TestReviewsTools:
 
     def test_get_reviews_caps_at_100(self, mock_client: MagicMock) -> None:
         """Test that max_results is capped at 100."""
-        mock_client.get_reviews.return_value = []
+        mock_client.get_reviews.return_value = client_module.ReviewList()
 
         get_reviews("com.example.app", max_results=200)
 

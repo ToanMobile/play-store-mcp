@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
+from play_store_mcp.text_safety import clean_text
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -729,7 +731,7 @@ def summarize_reviews(
         if max_rating is not None and (star is None or star > max_rating):
             continue
         matched += 1
-        kept.append({k: row[k] for k in _REVIEW_FIELDS if row.get(k)})
+        kept.append({k: clean_text(row[k]) for k in _REVIEW_FIELDS if row.get(k)})
     kept.sort(key=lambda r: r.get("review_submit_date_and_time", ""), reverse=True)
     rated = [(int(k), n) for k, n in distribution.items() if k != "unknown"]
     rated_total = sum(n for _, n in rated)

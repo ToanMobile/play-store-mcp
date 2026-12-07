@@ -16,6 +16,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > see three meta-tools (`search`/`get_schema`/`execute`) unless `CODE_MODE=0`
 > is set. See Changed below.
 
+> **Breaking — `get_reviews` returns an object.** It was a list of reviews; it
+> is now `{reviews, count, truncated, untrusted_content_note}`, plus `warning`
+> when paging stopped early.
+
+### Added (fork) — robustness
+- `PLAY_STORE_MCP_FAILURE_LOG=1` appends failed tool calls to a JSON-lines file
+  with secrets redacted (ported from upstream #191; code-mode source is never
+  written).
+- `PLAY_STORE_MCP_CHANGES_IN_REVIEW=error` refuses a commit while the app has
+  changes in review, instead of cancelling that review (from upstream #223).
+
+### Changed (fork) — robustness
+- A connection Google closed while idle no longer breaks every later call:
+  all clients drop the dead connection, and repeat the request if it is
+  idempotent (based on upstream #189). Timeouts are not repeated. Failing to
+  delete a temporary edit no longer hides the result of a read.
+- Retries stop after 180 seconds; vitals, review and bucket listings stop
+  paging after 180 seconds and return what they have, marked truncated.
+- `get_reviews` keeps the pages it already has when a later page fails.
+- Review text is stripped of terminal escapes, control characters, bidi
+  overrides and invisible tag characters, and results carry a note that it is
+  user-written data.
+- Error messages of every Google client include Google's reason codes, e.g.
+  `[SERVICE_DISABLED]`.
+
 ### Added (fork) — Play bulk reports (Cloud Storage)
 - Six read-only tools over the developer's reports bucket
   (`PLAY_STORE_GCS_BUCKET` or `bucket=`): `check_reports_access`,

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import http.client
 import os
 import random
 import re
+import ssl
 import tempfile
 import threading
 import time
@@ -14,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+import google.auth.exceptions
 import google_auth_httplib2
 import httplib2
 import structlog
@@ -76,8 +79,11 @@ from play_store_mcp.models import (
     ValidationResult,
     VoidedPurchase,
 )
+from play_store_mcp.text_safety import clean_optional, clean_text
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from googleapiclient._apis.androidpublisher.v3 import AndroidPublisherResource
 
 logger = structlog.get_logger(__name__)
@@ -95,6 +101,10 @@ _ResultT = TypeVar("_ResultT", bound=OperationResult)
 MAX_RETRIES = 3
 INITIAL_BACKOFF = 1.0  # seconds
 MAX_BACKOFF = 32.0  # seconds
+# No retry starts later than this after a call's first attempt, and no further
+# page is fetched later than this after a listing's first page.
+RETRY_BUDGET_SECONDS = 180.0
+PAGING_BUDGET_SECONDS = 180.0
 
 # Transport timeouts, in seconds. googleapiclient builds its own http with a
 # 60s socket timeout when none is passed, which is far shorter than Play takes
@@ -117,6 +127,47 @@ DEFAULT_REGIONS_VERSION = "2022/02"
 # requests (POST: create, upload, acknowledge, consume, refund, revoke, defer,
 # commit, ...) are only retried on 429 (throttled, so never applied).
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+# Failures that never produced an HTTP response, typically a pooled keep-alive
+# connection that Google closed while idle (BrokenPipeError, ConnectionResetError,
+# SSL EOF). TransportError is the same failure during an access-token refresh.
+_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
+    ConnectionError,
+    ssl.SSLError,
+    TimeoutError,
+    http.client.HTTPException,
+    google.auth.exceptions.TransportError,
+)
+
+# What ``edits.commit`` does when the app has changes in review. Unset, the
+# parameter is not sent and Google's default applies (cancel that review and
+# submit everything).
+CHANGES_IN_REVIEW_ENV = "PLAY_STORE_MCP_CHANGES_IN_REVIEW"
+_CHANGES_IN_REVIEW_BEHAVIORS = {
+    "cancel": "CANCEL_IN_REVIEW_AND_SUBMIT",
+    "error": "ERROR_IF_IN_REVIEW",
+}
+
+
+def changes_in_review_behavior() -> str | None:
+    """``changesInReviewBehavior`` for ``edits.commit``, or None to not send it.
+
+    ``cancel`` and ``error`` are case-insensitive. Any other value counts as
+    ``error``: the reason to set the variable is to protect a review, so a typo
+    must not cancel one.
+    """
+    raw = os.environ.get(CHANGES_IN_REVIEW_ENV, "").strip()
+    if not raw:
+        return None
+    behavior = _CHANGES_IN_REVIEW_BEHAVIORS.get(raw.lower())
+    if behavior is None:
+        logger.warning(
+            "Unrecognized changes-in-review setting; refusing commits while a change is in review",
+            env=CHANGES_IN_REVIEW_ENV,
+        )
+        return _CHANGES_IN_REVIEW_BEHAVIORS["error"]
+    return behavior
+
 
 # Revocation contexts for subscription refunds (Purchases.subscriptionsv2.revoke)
 _REVOCATION_CONTEXTS: dict[str, dict[str, dict]] = {
@@ -171,24 +222,36 @@ def _parse_review(review_data: dict[str, Any]) -> Review | None:
 
     return Review(
         review_id=review_data.get("reviewId", ""),
-        author_name=review_data.get("authorName", "Anonymous"),
+        author_name=clean_text(review_data.get("authorName", "Anonymous")),
         star_rating=user_comment.get("starRating", 0),
-        comment=user_comment.get("text", ""),
+        comment=clean_text(user_comment.get("text", "")),
         language=user_comment.get("reviewerLanguage", "en"),
         device=user_comment.get("device"),
         android_version=user_comment.get("androidOsVersion"),
         app_version_code=user_comment.get("appVersionCode"),
         app_version_name=user_comment.get("appVersionName"),
         last_modified=_parse_timestamp(user_comment.get("lastModified")),
-        developer_reply=dev_comment.get("text") if dev_comment else None,
+        developer_reply=clean_optional(dev_comment.get("text")) if dev_comment else None,
         developer_reply_time=(
             _parse_timestamp(dev_comment.get("lastModified")) if dev_comment else None
         ),
-        original_text=user_comment.get("originalText"),
+        original_text=clean_optional(user_comment.get("originalText")),
         thumbs_up_count=user_comment.get("thumbsUpCount"),
         thumbs_down_count=user_comment.get("thumbsDownCount"),
         device_metadata=user_comment.get("deviceMetadata"),
     )
+
+
+class ReviewList(list[Review]):
+    """Reviews plus whether paging stopped before the last one."""
+
+    truncated: bool = False
+    warning: str | None = None
+
+    def stop(self, reason: str, pages: int) -> None:
+        """Mark the list incomplete: paging ended after ``pages`` pages."""
+        self.truncated = True
+        self.warning = f"Stopped after {pages} page(s), {len(self)} matching review(s): {reason}"
 
 
 def _review_matches(
@@ -232,7 +295,7 @@ def _unsafe_track_name_reason(track: str) -> str | None:
 def _validate_package_name(package_name: str) -> None:
     if not _PACKAGE_NAME_PATTERN.fullmatch(package_name):
         raise PlayStoreClientError(
-            f"Invalid package name {package_name!r}: expected dot-separated segments "
+            f"Invalid package name {package_name[:200]!r}: expected dot-separated segments "
             "that start with a letter (e.g. com.example.app)"
         )
 
@@ -240,7 +303,7 @@ def _validate_package_name(package_name: str) -> None:
 def _validate_track_name(track: str) -> None:
     reason = _unsafe_track_name_reason(track)
     if reason:
-        raise PlayStoreClientError(f"Invalid track name {track!r}: {reason}")
+        raise PlayStoreClientError(f"Invalid track name {track[:200]!r}: {reason}")
 
 
 def _timeout_from_env(env_var: str, default: float) -> float:
@@ -310,26 +373,124 @@ def _is_retryable_status(status: int, *, retry_server_errors: bool) -> bool:
     return retry_server_errors and status in (500, 503)
 
 
-def _run_with_backoff(call, *, retry_server_errors=True):  # type: ignore[no-untyped-def]
-    """Run ``call`` with exponential-backoff retries on transient errors."""
+def _error_info_code(detail: Any) -> str | None:
+    """The non-empty ``reason`` of a ``google.rpc.ErrorInfo`` detail, else None."""
+    if not isinstance(detail, dict) or not str(detail.get("@type", "")).endswith("ErrorInfo"):
+        return None
+    code = detail.get("reason")
+    return code if isinstance(code, str) and code else None
+
+
+def _add_reason_codes(error: HttpError) -> None:
+    """Append Google's machine-readable reason codes to ``error.reason``.
+
+    ``HttpError.reason`` is only the error's ``message``; a code such as
+    ``CHANGES_ALREADY_IN_REVIEW`` or ``SERVICE_DISABLED`` lives in
+    ``error.details[].reason`` and would be dropped from every message built
+    from ``reason``. Legacy ``error.errors[].reason`` codes are left out.
+    """
+    details = getattr(error, "error_details", None)
+    reason = error.reason
+    if not isinstance(details, list) or not isinstance(reason, str):
+        return
+    codes = dict.fromkeys(code for code in map(_error_info_code, details) if code)
+    new = [code for code in codes if code not in reason]
+    if new:
+        error.reason = f"{reason} [{', '.join(new)}]".strip()
+
+
+@contextlib.contextmanager
+def _reconnect_after_failure(transport: Any) -> Iterator[None]:
+    """Close ``transport``'s pooled connections if the block's connection fails.
+
+    httplib2 re-raises a send-side socket error (BrokenPipeError on a
+    connection Google closed while idle) without discarding that connection, so
+    every later request on the transport would fail the same way. Closing the
+    pool makes the retry, or the next call, reconnect. Hold the transport's
+    lock: httplib2 is not thread-safe.
+    """
+    try:
+        yield
+    except _TRANSPORT_ERRORS as e:
+        close = getattr(transport, "close", None)
+        if callable(close):
+            with contextlib.suppress(OSError):
+                close()
+            logger.warning("Connection failed; dropped pooled connections", error=type(e).__name__)
+        raise
+
+
+def _execute_once(request: Any, *, upload_http: Any = None) -> Any:
+    """Send ``request`` once, over ``upload_http`` if given, else its own transport."""
+    if upload_http is not None:
+        with _reconnect_after_failure(upload_http):
+            return request.execute(http=upload_http)
+    with _reconnect_after_failure(getattr(request, "http", None)):
+        return request.execute()
+
+
+def _pages_in_budget(max_pages: int) -> Iterator[int]:
+    """Page indexes up to ``max_pages``, ending early once the time budget is spent."""
+    deadline = time.monotonic() + PAGING_BUDGET_SECONDS
+    for page in range(max_pages):
+        if page and time.monotonic() >= deadline:
+            return
+        yield page
+
+
+def _is_retryable_error(
+    error: BaseException, *, retry_server_errors: bool, retry_connection_errors: bool
+) -> bool:
+    """Whether a failed request should be repeated.
+
+    A dropped connection may have dropped after Google applied the request, so
+    it is retried on the same terms as a 5xx unless the caller says otherwise. A
+    timeout is never retried: the wait was already minutes long.
+    """
+    if isinstance(error, HttpError):
+        return _is_retryable_status(error.resp.status, retry_server_errors=retry_server_errors)
+    return retry_connection_errors and not _is_timeout_error(error)
+
+
+def _run_with_backoff(
+    call: Callable[[], Any],
+    *,
+    retry_server_errors: bool = True,
+    retry_connection_errors: bool | None = None,
+) -> Any:
+    """Run ``call`` with exponential-backoff retries on transient errors.
+
+    ``retry_connection_errors`` defaults to ``retry_server_errors``. No retry
+    starts once ``RETRY_BUDGET_SECONDS`` have passed since the first attempt.
+    """
+    if retry_connection_errors is None:
+        retry_connection_errors = retry_server_errors
     retries = 0
     backoff = INITIAL_BACKOFF
+    deadline = time.monotonic() + RETRY_BUDGET_SECONDS
 
     while retries < MAX_RETRIES:
         try:
             return call()
-        except HttpError as e:
-            if not _is_retryable_status(e.resp.status, retry_server_errors=retry_server_errors):
+        except (HttpError, *_TRANSPORT_ERRORS) as e:
+            if isinstance(e, HttpError):
+                _add_reason_codes(e)
+            if not _is_retryable_error(
+                e,
+                retry_server_errors=retry_server_errors,
+                retry_connection_errors=retry_connection_errors,
+            ):
                 raise
             retries += 1
-            if retries >= MAX_RETRIES:
+            if retries >= MAX_RETRIES or time.monotonic() >= deadline:
                 raise
 
             # Add jitter to prevent thundering herd
             sleep_time = backoff * (0.5 + random.random())  # noqa: S311 # nosec B311 — non-crypto jitter for retry backoff
             logger.warning(
                 "API error, retrying",
-                status=e.resp.status,
+                status=e.resp.status if isinstance(e, HttpError) else None,
+                error=type(e).__name__,
                 retry=retries,
                 sleep=sleep_time,
             )
@@ -610,13 +771,16 @@ class PlayStoreClient:
         )
         return self._upload_http
 
-    def _execute(self, request: Any, *, upload: bool = False) -> Any:
+    def _execute(
+        self, request: Any, *, upload: bool = False, retry_ambiguous: bool | None = None
+    ) -> Any:
         """Execute a googleapiclient request with retry/backoff.
 
         All Play API calls go through here. 429 (rate limited) is always
-        retried; 500/503 are retried only for idempotent HTTP methods. A
-        non-idempotent request (POST: create, upload, acknowledge, consume,
-        refund, revoke, defer, commit, ...) is not retried on a 5xx, because
+        retried; 500/503 and dropped connections are retried only for
+        idempotent HTTP methods, or with ``retry_ambiguous=True`` for a POST
+        whose duplicate is harmless. A non-idempotent request (POST: create, upload, acknowledge, consume,
+        refund, revoke, defer, commit, ...) is not retried on those, because
         the server may have already applied it and a retry could duplicate the
         side effect. Non-transient errors (e.g. 400/403/404) propagate to each
         caller's own ``except HttpError`` handling.
@@ -627,18 +791,18 @@ class PlayStoreClient:
         for what was a server-side status.
         """
         method = (getattr(request, "method", "") or "").upper()
-        retry_server_errors = method in _IDEMPOTENT_HTTP_METHODS
+        if retry_ambiguous is None:
+            retry_ambiguous = method in _IDEMPOTENT_HTTP_METHODS
         upload_http = self._get_upload_http() if upload else None
         lock = self._upload_http_lock if upload_http is not None else self._http_lock
-        execute_kwargs = {"http": upload_http} if upload_http is not None else {}
 
         def _locked_execute() -> Any:
             # Hold the lock only around the actual transport call, not the
             # backoff sleep between attempts, so retries don't serialize waits.
             with lock:
-                return request.execute(**execute_kwargs)
+                return _execute_once(request, upload_http=upload_http)
 
-        return _run_with_backoff(_locked_execute, retry_server_errors=retry_server_errors)
+        return _run_with_backoff(_locked_execute, retry_server_errors=retry_ambiguous)
 
     def _create_edit(self, package_name: str) -> str:
         """Create a new edit for the package.
@@ -651,7 +815,11 @@ class PlayStoreClient:
         """
         service = self._get_service()
         try:
-            result = self._execute(service.edits().insert(packageName=package_name, body={}))
+            # A POST, but a duplicate uncommitted edit is harmless, and this is
+            # usually the first call after an idle period.
+            result = self._execute(
+                service.edits().insert(packageName=package_name, body={}), retry_ambiguous=True
+            )
         except HttpError as e:
             self._logger.exception("Failed to create edit", error=str(e))
             raise PlayStoreClientError(f"Failed to create edit: {e.reason}") from e
@@ -662,12 +830,19 @@ class PlayStoreClient:
     def _commit_edit(self, package_name: str, edit_id: str) -> None:
         """Commit an edit.
 
+        ``PLAY_STORE_MCP_CHANGES_IN_REVIEW`` decides what happens to changes
+        already in review (see ``changes_in_review_behavior``).
+
         Args:
             package_name: App package name.
             edit_id: Edit ID to commit.
         """
         service = self._get_service()
-        self._execute(service.edits().commit(packageName=package_name, editId=edit_id))
+        kwargs: dict[str, Any] = {"packageName": package_name, "editId": edit_id}
+        behavior = changes_in_review_behavior()
+        if behavior is not None:
+            kwargs["changesInReviewBehavior"] = behavior
+        self._execute(service.edits().commit(**kwargs))
         self._logger.debug("Committed edit", package_name=package_name, edit_id=edit_id)
 
     def _delete_edit(self, package_name: str, edit_id: str) -> None:
@@ -681,8 +856,10 @@ class PlayStoreClient:
         try:
             self._execute(service.edits().delete(packageName=package_name, editId=edit_id))
             self._logger.debug("Deleted edit", package_name=package_name, edit_id=edit_id)
-        except HttpError as e:
-            # Edit may have already been committed or expired
+        except (HttpError, *_TRANSPORT_ERRORS) as e:
+            # The edit may already be committed or expired. Cleanup runs in
+            # ``finally`` blocks, where raising would replace a good result;
+            # an abandoned edit expires on its own.
             self._logger.debug("Edit cleanup failed", error=str(e))
 
     def _fail_result(
@@ -1367,7 +1544,7 @@ class PlayStoreClient:
         max_stars: int | None = None,
         version_code: int | None = None,
         unreplied_only: bool = False,
-    ) -> list[Review]:
+    ) -> ReviewList:
         """Get app reviews.
 
         reviews.list only returns reviews created or modified in the last
@@ -1385,7 +1562,9 @@ class PlayStoreClient:
             unreplied_only: Only reviews without a developer reply.
 
         Returns:
-            List of reviews.
+            The reviews, with ``truncated`` set when more may exist and
+            ``warning`` saying why paging stopped early. A failure after the
+            first page keeps the reviews already fetched.
         """
         for label, stars in (("min_stars", min_stars), ("max_stars", max_stars)):
             if stars is not None and not 1 <= stars <= 5:
@@ -1400,51 +1579,63 @@ class PlayStoreClient:
         )
         service = self._get_service()
 
-        try:
-            reviews: list[Review] = []
-            # reviews.list paginates via tokenPagination.nextPageToken and caps
-            # each page at ~100; loop until max_results collected (or exhausted).
-            filtering = (
-                min_stars is not None
-                or max_stars is not None
-                or version_code is not None
-                or unreplied_only
-            )
-            per_page = 100 if filtering else min(max_results, 100)
-            token: str | None = None
-            seen_tokens: set[str] = set()
-            pages = 0
-            # Each page costs one of the 200 reviews GETs per hour, so a
-            # selective filter must not page forever: cap pages and stop if
-            # Google repeats a token.
-            while len(reviews) < max_results and pages < MAX_REVIEW_PAGES:
-                pages += 1
-                kwargs: dict[str, Any] = {"packageName": package_name, "maxResults": per_page}
-                if translation_language:
-                    kwargs["translationLanguage"] = translation_language
-                if token:
-                    kwargs["token"] = token
+        filtering = (
+            min_stars is not None
+            or max_stars is not None
+            or version_code is not None
+            or unreplied_only
+        )
+        kwargs: dict[str, Any] = {
+            "packageName": package_name,
+            # reviews.list caps each page at 100.
+            "maxResults": 100 if filtering else min(max_results, 100),
+        }
+        if translation_language:
+            kwargs["translationLanguage"] = translation_language
+        reviews = ReviewList()
+        if max_results < 1:
+            return reviews
+        seen_tokens: set[str] = set()
+        # Each page costs one of the 200 reviews GETs per hour, so a selective
+        # filter must not page forever: cap pages and time, and stop if Google
+        # repeats a token.
+        page = 0
+        for page in _pages_in_budget(MAX_REVIEW_PAGES):
+            try:
                 result = self._execute(service.reviews().list(**kwargs))
-                for review_data in result.get("reviews", []):
-                    review = _parse_review(review_data)
-                    if review is not None and _review_matches(
-                        review,
-                        min_stars=min_stars,
-                        max_stars=max_stars,
-                        version_code=version_code,
-                        unreplied_only=unreplied_only,
-                    ):
-                        reviews.append(review)
-                token = result.get("tokenPagination", {}).get("nextPageToken")
-                if not token or token in seen_tokens:
-                    break
-                seen_tokens.add(token)
-
-            return reviews[:max_results]
-
-        except HttpError as e:
-            self._logger.exception("Failed to fetch reviews", error=str(e))
-            raise PlayStoreClientError(f"Failed to fetch reviews: {e.reason}") from e
+            except (HttpError, *_TRANSPORT_ERRORS) as e:
+                reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
+                if not page:
+                    self._logger.exception("Failed to fetch reviews", error=str(e))
+                    raise PlayStoreClientError(f"Failed to fetch reviews: {reason}") from e
+                self._logger.warning("Later review page failed; partial result", error=str(e))
+                reviews.stop(reason, page)
+                break
+            for review_data in result.get("reviews", []):
+                review = _parse_review(review_data)
+                if review is not None and _review_matches(
+                    review,
+                    min_stars=min_stars,
+                    max_stars=max_stars,
+                    version_code=version_code,
+                    unreplied_only=unreplied_only,
+                ):
+                    reviews.append(review)
+            token = result.get("tokenPagination", {}).get("nextPageToken")
+            if len(reviews) >= max_results:
+                reviews.truncated = bool(token) or len(reviews) > max_results
+                del reviews[max_results:]
+                break
+            if not token:
+                break
+            if token in seen_tokens:
+                reviews.stop("Google repeated a page token", page + 1)
+                break
+            seen_tokens.add(token)
+            kwargs["token"] = token
+        else:
+            reviews.stop("the page or time limit was reached", page + 1)
+        return reviews
 
     def get_review(
         self,
@@ -6120,9 +6311,16 @@ class PlayStoreClient:
             with os.fdopen(tmp_fd, "wb") as fh:
                 downloader = MediaIoBaseDownload(fh, request)
                 done = False
+
+                def _next_chunk() -> bool:
+                    with self._http_lock, _reconnect_after_failure(request.http):
+                        _status, finished = downloader.next_chunk()
+                    return bool(finished)
+
                 while not done:
-                    with self._http_lock:
-                        _status, done = downloader.next_chunk()
+                    # A chunk is written only once it arrived whole, so a
+                    # failed one can be asked for again.
+                    done = _run_with_backoff(_next_chunk)
             Path(tmp_name).replace(safe_path)
             succeeded = True
         finally:

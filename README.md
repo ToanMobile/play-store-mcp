@@ -303,7 +303,7 @@ Add to `.kiro/settings/mcp.json`:
 
 | Tool | Description |
 | --- | --- |
-| `get_reviews` | Recent reviews with thumbs, device metadata, original text; filters: `min_stars`, `max_stars`, `version_code`, `unreplied_only` |
+| `get_reviews` | Recent reviews with thumbs, device metadata, original text; filters: `min_stars`, `max_stars`, `version_code`, `unreplied_only`. Returns `reviews`, `count`, `truncated` |
 | `reply_to_review` | Reply to a user review |
 
 > **API limits:** `reviews.list` only returns reviews created or edited in the
@@ -454,6 +454,9 @@ partial set of files.
 | `PLAY_STORE_MCP_UPLOAD_TIMEOUT` | Socket read timeout, in seconds, for artifact uploads (APK, AAB, mapping, expansion, internal app sharing). Play can take many minutes to answer a large upload; when the client gives up first the real HTTP status is lost and the failure looks like a network fault | No (default: 1200) |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (path-traversal / arbitrary-write protection). Downloads are always confined; defaults to the working directory when unset | No (defaults to cwd); **recommended** for network/hosted deployments — the server warns if unset |
 | `PLAY_STORE_GCS_BUCKET` | Play bulk-reports bucket (`gs://pubsite_prod_rev_…`, from Play Console "Copy Cloud Storage URI") for the bulk report tools | Only for the bulk report tools |
+| `PLAY_STORE_MCP_CHANGES_IN_REVIEW` | What a commit does when the app has changes in review: `cancel` cancels that review and submits everything (Google's default), `error` refuses the commit. An unknown value counts as `error` | No |
+| `PLAY_STORE_MCP_FAILURE_LOG` | Set to `1` to append failed tool calls to a JSON-lines file. Arguments named like secrets (tokens, credentials, keys) are redacted; other arguments are written | No (default: off) |
+| `PLAY_STORE_MCP_FAILURE_LOG_PATH` | Path of that file; it is rotated at 5 MB | No (default: `~/.local/state/play-store-mcp/tool-failures.jsonl`) |
 | `CODE_MODE` | Set to `0` to opt out of the code-mode transform and use the classic tool list | No (default: on) |
 
 > **Uploading large bundles:** the MCP *client* also applies its own tool-call
@@ -521,6 +524,7 @@ The adapted code was modified.
 
 ## 🙏 Acknowledgments
 
+- Connection recovery, failure log and reason codes are based on later versions of [lusky3/play-store-mcp](https://github.com/lusky3/play-store-mcp) (MIT), the project this is a fork of
 - Inspired by [antoniolg/play-store-mcp](https://github.com/antoniolg/play-store-mcp) (Kotlin)
 - Built with the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 - Uses the [Google Play Developer API](https://developers.google.com/android-publisher)

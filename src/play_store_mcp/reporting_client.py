@@ -26,7 +26,12 @@ from google.auth.exceptions import GoogleAuthError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from play_store_mcp.client import PlayStoreClientError, _run_with_backoff
+from play_store_mcp.client import (
+    PlayStoreClientError,
+    _execute_once,
+    _pages_in_budget,
+    _run_with_backoff,
+)
 from play_store_mcp.credentials import load_service_account_credentials
 
 if TYPE_CHECKING:
@@ -514,7 +519,7 @@ class ReportingClient:
 
         def _locked_execute() -> Any:
             with self._http_lock:
-                return request.execute()
+                return _execute_once(request)
 
         # googleapiclient's execute() returns the decoded JSON body (a dict);
         # the retry helper is untyped, so pin the type here once for every caller.
@@ -602,15 +607,17 @@ class ReportingClient:
 
         Stops early, keeping what it has and the outstanding token (so callers
         report ``truncated``), if a page adds nothing, a token repeats, the
-        page budget (enough full pages for ``limit`` plus a little slack) is
-        spent, or a later page fails. A failure on the first page raises
+        page budget (enough full pages for ``limit`` plus a little slack) or
+        the time budget is spent, or a later page fails. A failure on the first page raises
         PlayStoreClientError, for HTTP and transport errors alike.
         """
         pages = _Pages()
         token: str | None = None
         seen: set[str] = set()
         max_pages = -(-limit // page_cap) + _EXTRA_PAGES
-        for _ in range(max_pages):
+        fetched = 0
+        for index in _pages_in_budget(max_pages):
+            fetched = index + 1
             try:
                 resp = self._execute(fetch(min(limit - len(pages.items), page_cap), token))
                 page, next_token = _split_page(resp, key)
@@ -635,8 +642,8 @@ class ReportingClient:
                 return pages
             seen.add(next_token)
             token = next_token
-        self._logger.warning("Pagination page budget spent; stopping", what=what)
-        pages.warning = f"Stopped after {max_pages} pages"
+        self._logger.warning("Pagination page or time budget spent; stopping", what=what)
+        pages.warning = f"Stopped after {fetched} pages"
         return pages
 
     def query_metric_set(
@@ -697,9 +704,7 @@ class ReportingClient:
                 page_body["pageToken"] = token
             return resource.query(name=name, body=page_body)
 
-        pages = self._paginate(
-            _fetch, "rows", max_rows, MAX_QUERY_PAGE_SIZE, f"query {metric_set}"
-        )
+        pages = self._paginate(_fetch, "rows", max_rows, MAX_QUERY_PAGE_SIZE, f"query {metric_set}")
         return {
             "metricSet": metric_set,
             "metrics": chosen_metrics,

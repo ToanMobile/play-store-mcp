@@ -14,6 +14,7 @@ import pytest
 from fastmcp import Client
 from googleapiclient.errors import HttpError
 
+import play_store_mcp.client as client_module
 import play_store_mcp.server as server
 from play_store_mcp.client import PlayStoreClient, PlayStoreClientError
 
@@ -439,12 +440,12 @@ def test_new_publisher_tools_run_in_read_only_mode(monkeypatch):
     client.list_track_releases.return_value = []
     client.get_country_availability.return_value = {"countries": []}
     client.convert_region_prices.return_value = {"convertedRegionPrices": {}}
-    client.get_reviews.return_value = []
+    client.get_reviews.return_value = client_module.ReviewList()
     with patch.object(server, "get_client_from_context", return_value=client):
         assert server.list_track_releases(PKG, "production") == []
         assert server.get_country_availability(PKG) == {"countries": []}
         assert server.convert_region_prices(PKG, "1", "USD") == {"convertedRegionPrices": {}}
-        assert server.get_reviews(PKG, min_stars=1, unreplied_only=True) == []
+        assert server.get_reviews(PKG, min_stars=1, unreplied_only=True)["reviews"] == []
     client.list_track_releases.assert_called_once()
     client.get_country_availability.assert_called_once()
     client.convert_region_prices.assert_called_once()
@@ -460,7 +461,7 @@ async def test_new_publisher_tools_run_through_mcp_in_read_only_mode(monkeypatch
     client.list_track_releases.return_value = []
     client.get_country_availability.return_value = {"countries": []}
     client.convert_region_prices.return_value = {"convertedRegionPrices": {}}
-    client.get_reviews.return_value = []
+    client.get_reviews.return_value = client_module.ReviewList()
     client.list_subscriptions.return_value = []
     calls = {
         "list_track_releases": {"package_name": PKG, "track": "production"},

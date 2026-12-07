@@ -27,7 +27,13 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from play_store_mcp import reports
-from play_store_mcp.client import PlayStoreClientError, _run_with_backoff, _validate_package_name
+from play_store_mcp.client import (
+    PlayStoreClientError,
+    _execute_once,
+    _pages_in_budget,
+    _run_with_backoff,
+    _validate_package_name,
+)
 from play_store_mcp.credentials import load_service_account_credentials
 
 if TYPE_CHECKING:
@@ -223,7 +229,7 @@ class GcsReportsClient:
     def _run(self, request: Any, what: str, *, object_read: bool = False) -> Any:
         def _locked() -> Any:
             with self._http_lock:
-                return request.execute()
+                return _execute_once(request)
 
         try:
             # Every call here is a GET, so 5xx is safe to retry.
@@ -260,7 +266,7 @@ class GcsReportsClient:
         token: str | None = None
         seen: set[str] = set()
         names: set[str] = set()
-        for _ in range(_MAX_PAGES):
+        for _ in _pages_in_budget(_MAX_PAGES):
             kwargs: dict[str, Any] = {
                 "bucket": bucket,
                 "prefix": prefix,
