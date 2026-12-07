@@ -1,14 +1,21 @@
-"""Google Play Developer Reporting API client (Android Vitals: crash/ANR).
+"""Google Play Developer Reporting API client (Android Vitals).
 
 Adapted from the crash/ANR query logic in AgiMaulana/GooglePlayConsoleMcp
 (MIT licensed), rewired onto this project's PlayStoreClientError/backoff/
 service-caching conventions instead of a bare AuthorizedSession.
+
+Every metric set, metric, dimension and aggregation period in ``METRIC_SETS``
+is copied from the bundled ``playdeveloperreporting.v1beta1`` discovery
+document (rev 20260813); ``tests/test_reporting_vitals.py`` re-checks each
+name against that document, so a typo fails the suite instead of the API.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import threading
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -28,18 +35,182 @@ logger = structlog.get_logger(__name__)
 
 REPORTING_SCOPES = ["https://www.googleapis.com/auth/playdeveloperreporting"]
 
+# Dimensions shared by the rate metric sets (crash, ANR, wakelock, wakeup,
+# slow start, slow rendering, LMK) and the memory metric sets.
+COMMON_DIMENSIONS: tuple[str, ...] = (
+    "apiLevel",
+    "versionCode",
+    "deviceModel",
+    "deviceBrand",
+    "deviceType",
+    "countryCode",
+    "deviceRamBucket",
+    "deviceSocMake",
+    "deviceSocModel",
+    "deviceCpuMake",
+    "deviceCpuModel",
+    "deviceGpuMake",
+    "deviceGpuModel",
+    "deviceGpuVersion",
+    "deviceVulkanVersion",
+    "deviceGlEsVersion",
+    "deviceScreenSize",
+    "deviceScreenDpi",
+)
+
+# errors.counts drops deviceBrand/countryCode and adds issueId.
+ERROR_COUNT_DIMENSIONS: tuple[str, ...] = (
+    *(d for d in COMMON_DIMENSIONS if d not in {"deviceBrand", "countryCode"}),
+    "issueId",
+)
+
+MEMORY_DIMENSIONS: tuple[str, ...] = (*COMMON_DIMENSIONS, "processName", "appState")
+
+USER_COHORTS: tuple[str, ...] = ("OS_PUBLIC", "APP_TESTERS", "OS_BETA")
+START_TYPES: tuple[str, ...] = ("HOT", "WARM", "COLD")
+
+# The API coerces pageSize above this; anomalies.list caps at 100.
+MAX_QUERY_PAGE_SIZE = 100_000
+MAX_ANOMALY_PAGE_SIZE = 100
+# Default ceiling on rows a single query returns across all pages. A
+# deviceModel breakdown over 30 days easily reaches tens of thousands of rows,
+# which no MCP client can display; callers can raise it explicitly.
+DEFAULT_MAX_ROWS = 1000
+HARD_MAX_ROWS = 100_000
+
+# Filter values are interpolated into an AIP-160 expression, so only allow
+# characters that real dimension values use (device models look like
+# "google/coral", SoC models like "Exynos 2100").
+_FILTER_VALUE_RE = re.compile(r"^[A-Za-z0-9 _./:+()-]{1,200}$")
+
+
+@dataclass(frozen=True)
+class MetricSetSpec:
+    """Static description of one Reporting API metric set."""
+
+    resource_id: str
+    path: tuple[str, ...]  # attribute chain under service.vitals()
+    metrics: tuple[str, ...]
+    default_metrics: tuple[str, ...]
+    dimensions: tuple[str, ...]
+    required_dimensions: tuple[str, ...] = ()
+    aggregation_periods: tuple[str, ...] = ("DAILY",)
+    supports_user_cohort: bool = True
+
+
+def _weighted(*names: str) -> tuple[str, ...]:
+    """Expand rate metric names with their 7d/28d user-weighted variants."""
+    out: list[str] = []
+    for n in names:
+        out += [n, f"{n}7dUserWeighted", f"{n}28dUserWeighted"]
+    return tuple(out)
+
+
+def _percentiles(prefix: str) -> tuple[str, ...]:
+    """Memory metric sets: P50..P99 percentiles plus distinctUsers."""
+    return (*(f"{prefix}P{p}" for p in (50, 75, 90, 95, 99)), "distinctUsers")
+
+
+METRIC_SETS: dict[str, MetricSetSpec] = {
+    "crashrate": MetricSetSpec(
+        resource_id="crashRateMetricSet",
+        path=("crashrate",),
+        metrics=(*_weighted("crashRate", "userPerceivedCrashRate"), "distinctUsers"),
+        default_metrics=(*_weighted("crashRate", "userPerceivedCrashRate"), "distinctUsers"),
+        dimensions=COMMON_DIMENSIONS,
+        aggregation_periods=("DAILY", "HOURLY"),
+    ),
+    "anrrate": MetricSetSpec(
+        resource_id="anrRateMetricSet",
+        path=("anrrate",),
+        metrics=(*_weighted("anrRate", "userPerceivedAnrRate"), "distinctUsers"),
+        default_metrics=(*_weighted("anrRate", "userPerceivedAnrRate"), "distinctUsers"),
+        dimensions=COMMON_DIMENSIONS,
+        aggregation_periods=("DAILY", "HOURLY"),
+    ),
+    "stuckbackgroundwakelockrate": MetricSetSpec(
+        resource_id="stuckBackgroundWakelockRateMetricSet",
+        path=("stuckbackgroundwakelockrate",),
+        metrics=(*_weighted("stuckBgWakelockRate"), "distinctUsers"),
+        default_metrics=(*_weighted("stuckBgWakelockRate"), "distinctUsers"),
+        dimensions=COMMON_DIMENSIONS,
+    ),
+    "excessivewakeuprate": MetricSetSpec(
+        resource_id="excessiveWakeupRateMetricSet",
+        path=("excessivewakeuprate",),
+        metrics=(*_weighted("excessiveWakeupRate"), "distinctUsers"),
+        default_metrics=(*_weighted("excessiveWakeupRate"), "distinctUsers"),
+        dimensions=COMMON_DIMENSIONS,
+    ),
+    "slowstartrate": MetricSetSpec(
+        resource_id="slowStartRateMetricSet",
+        path=("slowstartrate",),
+        metrics=(*_weighted("slowStartRate"), "distinctUsers"),
+        default_metrics=(*_weighted("slowStartRate"), "distinctUsers"),
+        dimensions=COMMON_DIMENSIONS,
+        required_dimensions=("startType",),
+    ),
+    "slowrenderingrate": MetricSetSpec(
+        resource_id="slowRenderingRateMetricSet",
+        path=("slowrenderingrate",),
+        metrics=(*_weighted("slowRenderingRate20Fps", "slowRenderingRate30Fps"), "distinctUsers"),
+        default_metrics=(
+            *_weighted("slowRenderingRate20Fps", "slowRenderingRate30Fps"),
+            "distinctUsers",
+        ),
+        dimensions=COMMON_DIMENSIONS,
+    ),
+    "lmkrate": MetricSetSpec(
+        resource_id="lmkRateMetricSet",
+        path=("lmkrate",),
+        metrics=(*_weighted("userPerceivedLmkRate"), "distinctUsers"),
+        default_metrics=(*_weighted("userPerceivedLmkRate"), "distinctUsers"),
+        dimensions=COMMON_DIMENSIONS,
+    ),
+    "errorcounts": MetricSetSpec(
+        resource_id="errorCountMetricSet",
+        path=("errors", "counts"),
+        metrics=("errorReportCount", "distinctUsers"),
+        default_metrics=("errorReportCount", "distinctUsers"),
+        dimensions=ERROR_COUNT_DIMENSIONS,
+        required_dimensions=("reportType",),
+        aggregation_periods=("DAILY", "HOURLY"),
+        supports_user_cohort=False,
+    ),
+    "anonrssandswapmemoryusage": MetricSetSpec(
+        resource_id="anonRssAndSwapMemoryUsageMetricSet",
+        path=("anonrssandswapmemoryusage",),
+        metrics=_percentiles("anonRssAndSwapMemoryUsage"),
+        default_metrics=_percentiles("anonRssAndSwapMemoryUsage"),
+        dimensions=MEMORY_DIMENSIONS,
+    ),
+    "bitmapmemoryusage": MetricSetSpec(
+        resource_id="bitmapMemoryUsageMetricSet",
+        path=("bitmapmemoryusage",),
+        metrics=_percentiles("bitmapMemoryUsage"),
+        default_metrics=_percentiles("bitmapMemoryUsage"),
+        dimensions=MEMORY_DIMENSIONS,
+    ),
+}
+
 
 def _date_parts(dt: datetime) -> dict[str, int]:
     return {"year": dt.year, "month": dt.month, "day": dt.day}
 
 
 def _parse_reporting_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Flatten the timelineSpec dimension/metric rows returned by a vitals query."""
+    """Flatten the timelineSpec dimension/metric rows returned by a vitals query.
+
+    Every dimension in the row becomes a top-level key; ``versionCode`` is
+    always present (None when the query did not slice by it) because
+    get_vitals_summary groups on it.
+    """
     parsed = []
     for row in rows:
-        dims = {
+        dims: dict[str, Any] = {
             d.get("dimension"): d.get("stringValue") or d.get("int64Value")
             for d in row.get("dimensions", [])
+            if d.get("dimension")
         }
         metrics: dict[str, Any] = {}
         for m in row.get("metrics", []):
@@ -54,9 +225,107 @@ def _parse_reporting_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     val = None
             metrics[name] = val
         parsed.append(
-            {"date": row.get("startTime", {}), "versionCode": dims.get("versionCode"), **metrics}
+            {
+                "date": row.get("startTime", {}),
+                "versionCode": dims.pop("versionCode", None),
+                **dims,
+                **metrics,
+            }
         )
     return parsed
+
+
+def build_filter(filters: dict[str, str] | None, allowed_dimensions: tuple[str, ...]) -> str:
+    """Build an AIP-160 equality filter, rejecting unknown dimensions/unsafe values."""
+    if not filters:
+        return ""
+    parts = []
+    for dim, value in filters.items():
+        if dim not in allowed_dimensions:
+            raise PlayStoreClientError(
+                f"Cannot filter on dimension {dim!r}; allowed: {', '.join(allowed_dimensions)}"
+            )
+        sval = str(value)
+        if not _FILTER_VALUE_RE.match(sval):
+            raise PlayStoreClientError(
+                f"Invalid filter value for {dim!r}: {sval!r} "
+                "(letters, digits, space and _ . / : + ( ) - only)"
+            )
+        parts.append(f'{dim} = "{sval}"')
+    return " AND ".join(parts)
+
+
+def _reject_unknown(
+    kind: str, metric_set: str, chosen: list[str], allowed: tuple[str, ...]
+) -> None:
+    bad = [c for c in chosen if c not in allowed]
+    if bad:
+        raise PlayStoreClientError(
+            f"Unsupported {kind}(s) for {metric_set}: {bad}; allowed: {', '.join(allowed)}"
+        )
+
+
+def _choose_metrics(
+    spec: MetricSetSpec, metric_set: str, metrics: list[str] | None, period: str
+) -> list[str]:
+    """Pick and validate the metrics for a query.
+
+    The API rejects the rolling user-weighted metrics on HOURLY timelines
+    (verified live 2026-12-07), so they are dropped from the default and
+    refused when asked for explicitly.
+    """
+    allowed = spec.metrics
+    if period == "HOURLY":
+        allowed = tuple(m for m in spec.metrics if not m.endswith("UserWeighted"))
+    chosen = list(metrics) if metrics else [m for m in spec.default_metrics if m in allowed]
+    _reject_unknown("metric", f"{metric_set} ({period})", chosen, allowed)
+    return chosen
+
+
+def _validate_query(
+    metric_set: str,
+    *,
+    metrics: list[str] | None,
+    dimensions: list[str] | None,
+    aggregation_period: str,
+    filters: dict[str, str] | None,
+    version_code: str | None,
+    user_cohort: str | None,
+) -> tuple[MetricSetSpec, list[str], list[str], str, str]:
+    """Validate a vitals query against ``METRIC_SETS`` before any API call.
+
+    Returns (spec, metrics, dimensions incl. required ones, aggregation period,
+    filter expression).
+    """
+    spec = METRIC_SETS.get(metric_set)
+    if spec is None:
+        raise PlayStoreClientError(
+            f"Unknown metric set {metric_set!r}; choose one of: {', '.join(METRIC_SETS)}"
+        )
+    period = aggregation_period.upper()
+    if period not in spec.aggregation_periods:
+        raise PlayStoreClientError(
+            f"{metric_set} supports aggregation {spec.aggregation_periods}, not {period!r}"
+        )
+    chosen_metrics = _choose_metrics(spec, metric_set, metrics, period)
+    allowed_dims = (*spec.required_dimensions, *spec.dimensions)
+    chosen_dims = list(dimensions) if dimensions is not None else ["versionCode"]
+    _reject_unknown("dimension", metric_set, chosen_dims, allowed_dims)
+    for req in spec.required_dimensions:
+        if req not in chosen_dims:
+            chosen_dims.insert(0, req)
+    if user_cohort and not spec.supports_user_cohort:
+        raise PlayStoreClientError(f"{metric_set} does not support user_cohort")
+    if user_cohort and user_cohort not in USER_COHORTS:
+        raise PlayStoreClientError(
+            f"Invalid user_cohort {user_cohort!r}; choose one of: {', '.join(USER_COHORTS)}"
+        )
+    all_filters = dict(filters or {})
+    if version_code:
+        if not str(version_code).isdigit():
+            raise PlayStoreClientError(f"version_code must be digits, got {version_code!r}")
+        all_filters["versionCode"] = str(version_code)
+    return spec, chosen_metrics, chosen_dims, period, build_filter(all_filters, allowed_dims)
 
 
 class ReportingClient:
@@ -104,7 +373,9 @@ class ReportingClient:
 
     def _execute(self, request: Any) -> dict[str, Any]:
         method = (getattr(request, "method", "") or "").upper()
-        retry_server_errors = method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE")
+        # vitals *.query endpoints are POST but read-only and idempotent, so
+        # they are safe to retry on 5xx like a GET.
+        retry_server_errors = method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE", "POST")
 
         def _locked_execute() -> Any:
             with self._http_lock:
@@ -117,13 +388,155 @@ class ReportingClient:
             _run_with_backoff(_locked_execute, retry_server_errors=retry_server_errors),
         )
 
-    # (Python attribute name on `vitals()`, camelCase MetricSet resource id)
-    _METRIC_SETS: ClassVar[dict[str, str]] = {
-        "crashrate": "crashRateMetricSet",
-        "anrrate": "anrRateMetricSet",
-        "stuckbackgroundwakelockrate": "stuckBackgroundWakelockRateMetricSet",
-        "excessivewakeuprate": "excessiveWakeupRateMetricSet",
-    }
+    # Kept for callers/tests that look up resource ids by metric set name.
+    _METRIC_SETS: ClassVar[dict[str, str]] = {k: v.resource_id for k, v in METRIC_SETS.items()}
+
+    def _metric_set_resource(self, spec: MetricSetSpec) -> Any:
+        resource: Any = self._get_service().vitals()
+        for attr in spec.path:
+            resource = getattr(resource, attr)()
+        return resource
+
+    def _latest_end_time(
+        self, resource: Any, name: str, aggregation_period: str
+    ) -> dict[str, Any] | None:
+        """Return the metric set's ``latestEndTime`` for the period, if available.
+
+        Data freshness differs per metric set (slow start / memory can lag more
+        than crash/ANR); querying past it returns 400, so ask the API instead of
+        assuming "yesterday".
+        """
+        try:
+            info = self._execute(resource.get(name=name))
+        except (HttpError, PlayStoreClientError) as e:
+            self._logger.warning("Freshness lookup failed; falling back", name=name, error=str(e))
+            return None
+        for fresh in (info.get("freshnessInfo") or {}).get("freshnesses", []):
+            if fresh.get("aggregationPeriod") == aggregation_period and fresh.get("latestEndTime"):
+                return cast("dict[str, Any]", fresh["latestEndTime"])
+        return None
+
+    @staticmethod
+    def _timeline(
+        end_time: dict[str, Any] | None, days: int, aggregation_period: str
+    ) -> dict[str, Any]:
+        if aggregation_period == "HOURLY":
+            if end_time and "hours" in end_time:
+                end = datetime(
+                    end_time["year"],
+                    end_time["month"],
+                    end_time["day"],
+                    end_time["hours"],
+                    tzinfo=UTC,
+                ) - timedelta(hours=1)
+                # The query endpoint caps endTime one hour below the
+                # metric set's advertised HOURLY latestEndTime (live: get says
+                # 04:00, query rejects anything after 03:00), so stay one
+                # hour behind it.
+            else:
+                end = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(
+                    hours=6
+                )
+            start = end - timedelta(days=days)
+            tz = {"id": "UTC"}
+            return {
+                "aggregationPeriod": "HOURLY",
+                "startTime": {**_date_parts(start), "hours": start.hour, "timeZone": tz},
+                "endTime": {**_date_parts(end), "hours": end.hour, "timeZone": tz},
+            }
+        if end_time:
+            end = datetime(end_time["year"], end_time["month"], end_time["day"], tzinfo=UTC)
+        else:
+            # Vitals data lags ~1 day; using today as endTime returns 400.
+            end = datetime.now(UTC) - timedelta(days=1)
+        start = end - timedelta(days=days)
+        spec: dict[str, Any] = {
+            "aggregationPeriod": "DAILY",
+            "startTime": _date_parts(start),
+            "endTime": _date_parts(end),
+        }
+        tz_daily = (end_time or {}).get("timeZone")
+        if tz_daily:
+            spec["startTime"]["timeZone"] = tz_daily
+            spec["endTime"]["timeZone"] = tz_daily
+        return spec
+
+    def query_metric_set(
+        self,
+        package_name: str,
+        metric_set: str,
+        *,
+        metrics: list[str] | None = None,
+        dimensions: list[str] | None = None,
+        days: int = 7,
+        aggregation_period: str = "DAILY",
+        filters: dict[str, str] | None = None,
+        version_code: str | None = None,
+        user_cohort: str | None = None,
+        max_rows: int = DEFAULT_MAX_ROWS,
+    ) -> dict[str, Any]:
+        """Query any vitals metric set, paging through ``nextPageToken``.
+
+        Inputs are validated against ``METRIC_SETS`` before any API call. The
+        metric set's required dimension (``startType`` for slow start,
+        ``reportType`` for error counts) is always added.
+
+        Returns ``{"rows", "metricSet", "metrics", "dimensions", "timelineSpec",
+        "truncated", "nextPageToken"}``; ``truncated`` is True when more rows
+        exist than ``max_rows``.
+        """
+        spec, chosen_metrics, chosen_dims, aggregation_period, filter_expr = _validate_query(
+            metric_set,
+            metrics=metrics,
+            dimensions=dimensions,
+            aggregation_period=aggregation_period,
+            filters=filters,
+            version_code=version_code,
+            user_cohort=user_cohort,
+        )
+        days = max(1, min(int(days), 365))
+        max_rows = max(1, min(int(max_rows), HARD_MAX_ROWS))
+
+        resource = self._metric_set_resource(spec)
+        name = f"apps/{package_name}/{spec.resource_id}"
+        timeline = self._timeline(
+            self._latest_end_time(resource, name, aggregation_period), days, aggregation_period
+        )
+        body: dict[str, Any] = {
+            "timelineSpec": timeline,
+            "metrics": chosen_metrics,
+            "dimensions": chosen_dims,
+        }
+        if filter_expr:
+            body["filter"] = filter_expr
+        if user_cohort:
+            body["userCohort"] = user_cohort
+
+        rows: list[dict[str, Any]] = []
+        token: str | None = None
+        while True:
+            page_body = {**body, "pageSize": min(max_rows - len(rows), MAX_QUERY_PAGE_SIZE)}
+            if token:
+                page_body["pageToken"] = token
+            try:
+                resp = self._execute(resource.query(name=name, body=page_body))
+            except HttpError as e:
+                self._logger.exception("Vitals query failed", metric_set=metric_set, error=str(e))
+                raise PlayStoreClientError(f"Failed to query {metric_set}: {e.reason}") from e
+            rows.extend(resp.get("rows", []))
+            token = resp.get("nextPageToken") or None
+            if not token or len(rows) >= max_rows:
+                break
+
+        return {
+            "metricSet": metric_set,
+            "metrics": chosen_metrics,
+            "dimensions": chosen_dims,
+            "timelineSpec": timeline,
+            "rows": rows[:max_rows],
+            "truncated": bool(token) or len(rows) > max_rows,
+            "nextPageToken": token,
+        }
 
     def _query_metric_set(
         self,
@@ -133,32 +546,16 @@ class ReportingClient:
         days: int,
         version_code: str | None = None,
     ) -> dict[str, Any]:
-        # Vitals data lags ~1 day; using today as endTime returns 400.
-        end = datetime.now(UTC) - timedelta(days=1)
-        start = end - timedelta(days=days)
-        body: dict[str, Any] = {
-            "timelineSpec": {
-                "aggregationPeriod": "DAILY",
-                "startTime": _date_parts(start),
-                "endTime": _date_parts(end),
-            },
-            "metrics": metrics,
-            "dimensions": ["versionCode"],
-            "pageSize": days * 10,
-        }
-        if version_code:
-            body["filter"] = f'versionCode = "{version_code}"'
-
-        service = self._get_service()
-        resource = getattr(service.vitals(), metric_set)()
-        resource_id = self._METRIC_SETS[metric_set]
-        try:
-            return self._execute(
-                resource.query(name=f"apps/{package_name}/{resource_id}", body=body)
-            )
-        except HttpError as e:
-            self._logger.exception("Vitals query failed", metric_set=metric_set, error=str(e))
-            raise PlayStoreClientError(f"Failed to query {metric_set}: {e.reason}") from e
+        """Backward-compatible wrapper: one metric set sliced by versionCode."""
+        return self.query_metric_set(
+            package_name,
+            metric_set,
+            metrics=metrics,
+            dimensions=["versionCode"],
+            days=days,
+            version_code=version_code,
+            max_rows=HARD_MAX_ROWS,
+        )
 
     def query_crash_rate(
         self, package_name: str, days: int = 7, version_code: str | None = None
@@ -166,7 +563,7 @@ class ReportingClient:
         return self._query_metric_set(
             package_name,
             "crashrate",
-            ["crashRate", "userPerceivedCrashRate", "distinctUsers"],
+            list(METRIC_SETS["crashrate"].default_metrics),
             days,
             version_code,
         )
@@ -177,7 +574,7 @@ class ReportingClient:
         return self._query_metric_set(
             package_name,
             "anrrate",
-            ["anrRate", "userPerceivedAnrRate", "distinctUsers"],
+            list(METRIC_SETS["anrrate"].default_metrics),
             days,
             version_code,
         )
@@ -188,7 +585,7 @@ class ReportingClient:
         return self._query_metric_set(
             package_name,
             "stuckbackgroundwakelockrate",
-            ["stuckBackgroundWakelockRate", "distinctUsers"],
+            list(METRIC_SETS["stuckbackgroundwakelockrate"].default_metrics),
             days,
             version_code,
         )
@@ -199,10 +596,82 @@ class ReportingClient:
         return self._query_metric_set(
             package_name,
             "excessivewakeuprate",
-            ["excessiveWakeupRate", "distinctUsers"],
+            list(METRIC_SETS["excessivewakeuprate"].default_metrics),
             days,
             version_code,
         )
+
+    def list_anomalies(
+        self,
+        package_name: str,
+        days: int | None = 30,
+        max_results: int = 50,
+    ) -> dict[str, Any]:
+        """List vitals anomalies (anomalies.list), newest data first.
+
+        ``days`` limits to anomalies active in the last N days via the
+        ``activeBetween`` filter; ``None``/0 lists all.
+        """
+        max_results = max(1, min(int(max_results), 1000))
+        kwargs: dict[str, Any] = {"parent": f"apps/{package_name}"}
+        if days:
+            start = datetime.now(UTC) - timedelta(days=max(1, min(int(days), 365)))
+            kwargs["filter"] = f'activeBetween("{start.strftime("%Y-%m-%dT%H:%M:%SZ")}", UNBOUNDED)'
+        service: Any = self._get_service()
+        anomalies: list[dict[str, Any]] = []
+        token: str | None = None
+        while True:
+            page_kwargs = {
+                **kwargs,
+                "pageSize": min(max_results - len(anomalies), MAX_ANOMALY_PAGE_SIZE),
+            }
+            if token:
+                page_kwargs["pageToken"] = token
+            try:
+                resp = self._execute(service.anomalies().list(**page_kwargs))
+            except HttpError as e:
+                self._logger.exception("anomalies.list failed", error=str(e))
+                raise PlayStoreClientError(f"Failed to list anomalies: {e.reason}") from e
+            anomalies.extend(resp.get("anomalies", []))
+            token = resp.get("nextPageToken") or None
+            if not token or len(anomalies) >= max_results:
+                break
+        return {
+            "anomalies": anomalies[:max_results],
+            "truncated": bool(token) or len(anomalies) > max_results,
+        }
+
+    def search_apps(self, max_results: int = 100) -> dict[str, Any]:
+        """List apps the service account can read in the Reporting API (apps.search)."""
+        max_results = max(1, min(int(max_results), 1000))
+        service: Any = self._get_service()
+        apps: list[dict[str, Any]] = []
+        token: str | None = None
+        while True:
+            page_kwargs: dict[str, Any] = {"pageSize": min(max_results - len(apps), 1000)}
+            if token:
+                page_kwargs["pageToken"] = token
+            try:
+                resp = self._execute(service.apps().search(**page_kwargs))
+            except HttpError as e:
+                self._logger.exception("apps.search failed", error=str(e))
+                raise PlayStoreClientError(f"Failed to search apps: {e.reason}") from e
+            apps.extend(resp.get("apps", []))
+            token = resp.get("nextPageToken") or None
+            if not token or len(apps) >= max_results:
+                break
+        return {"apps": apps[:max_results], "truncated": bool(token) or len(apps) > max_results}
+
+    def fetch_release_filter_options(self, package_name: str) -> dict[str, Any]:
+        """Return tracks/releases/version codes usable as vitals filters."""
+        service: Any = self._get_service()
+        try:
+            return self._execute(
+                service.apps().fetchReleaseFilterOptions(name=f"apps/{package_name}")
+            )
+        except HttpError as e:
+            self._logger.exception("fetchReleaseFilterOptions failed", error=str(e))
+            raise PlayStoreClientError(f"Failed to fetch release filter options: {e.reason}") from e
 
     def search_error_issues(
         self,

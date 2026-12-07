@@ -323,6 +323,29 @@ Add to `.kiro/settings/mcp.json`:
 | --- | --- |
 | `batch_deploy` | Deploy to multiple tracks simultaneously |
 
+### Android Vitals Tools (Play Developer Reporting API)
+
+| Tool | Description |
+| --- | --- |
+| `get_vitals_summary` | Crash + ANR per version code with bad-behavior flags |
+| `get_crash_rate` / `get_anr_rate` | Daily crash / ANR rate incl. 7d/28d user-weighted |
+| `get_wakelock_rate` / `get_wakeup_rate` | Stuck background wakelock / excessive wakeup rate |
+| `get_slow_start_rate` | Slow start rate by `startType` (HOT/WARM/COLD) |
+| `get_slow_rendering_rate` | Slow rendering (20/30 FPS) — games only |
+| `get_lmk_rate` | User-perceived low-memory-kill rate |
+| `get_error_counts` | Absolute error report counts by `reportType` (CRASH/ANR/NON_FATAL) |
+| `get_memory_usage` | Anon RSS+swap or bitmap memory percentiles (P50–P99) |
+| `query_vitals` | Any metric set with chosen metrics, dimensions (countryCode, deviceModel, apiLevel, deviceRamBucket, …), filters, DAILY/HOURLY |
+| `list_vitals_anomalies` | Anomalies Play detected in vitals metrics |
+| `list_error_issues` / `get_error_reports` | Error issues and raw reports with stack traces |
+| `list_reporting_apps` / `get_release_filter_options` | Apps visible to the service account; releases/version codes to filter by |
+
+Notes: data lags about 1–2 days (the window ends at each metric set's
+freshness); HOURLY exists only for crash, ANR and error counts and has no
+user-weighted metrics; every extra dimension multiplies rows, so results stop
+at `max_rows` (default 1000) with `truncated: true`. The service account needs
+the **View app quality data** permission.
+
 ## 📋 Google Cloud Setup
 
 ### 1. Create a Service Account

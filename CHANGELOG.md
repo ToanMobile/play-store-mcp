@@ -16,6 +16,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > see three meta-tools (`search`/`get_schema`/`execute`) unless `CODE_MODE=0`
 > is set. See Changed below.
 
+### Added (fork) — Android Vitals
+- Every metric set of the Play Developer Reporting API v1beta1 is now
+  reachable: `query_vitals` (any metric set, chosen metrics/dimensions,
+  equality filters, user cohort, DAILY/HOURLY) plus `get_slow_start_rate`,
+  `get_slow_rendering_rate` (games only), `get_lmk_rate`, `get_error_counts`,
+  `get_memory_usage` (anon RSS+swap / bitmap percentiles),
+  `list_vitals_anomalies`, `list_reporting_apps` and
+  `get_release_filter_options`.
+- Rate metric sets return the `*7dUserWeighted` / `*28dUserWeighted` variants
+  (the values Play compares with the bad-behavior thresholds).
+- Vitals queries follow `nextPageToken` up to `max_rows` (default 1000) and
+  report `truncated`; previously `pageSize=days*10` silently cut rows.
+- The query window ends at the metric set's own `freshnessInfo.latestEndTime`
+  instead of assuming "yesterday".
+
+### Fixed (fork) — Android Vitals
+- `get_wakelock_rate` always failed with 400: it asked for
+  `stuckBackgroundWakelockRate`, but the metric is `stuckBgWakelockRate`.
+  `tests/test_reporting_vitals.py` now checks every metric set, metric,
+  dimension and aggregation period against the bundled discovery document.
+- Vitals inputs (metric names, dimensions, filter values, version codes,
+  cohorts) are validated before any API call, and filter values are
+  restricted to a safe character set before being placed in the AIP-160
+  filter expression.
+
 ### Security (fork)
 - HTTP transports (`sse`/`streamable-http`) support bearer-token auth via
   `PLAY_STORE_MCP_AUTH_TOKEN` / `--auth-token` (constant-time check on every

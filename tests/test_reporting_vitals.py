@@ -1,0 +1,473 @@
+"""Tests for the Android Vitals (Play Developer Reporting API) surface.
+
+Metric/dimension names are checked against the discovery document bundled
+with google-api-python-client, so a typo (like the old
+``stuckBackgroundWakelockRate`` metric, which the API rejects) fails here
+instead of at runtime.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import googleapiclient
+import pytest
+from googleapiclient.errors import HttpError
+
+import play_store_mcp.reporting_client as rc
+import play_store_mcp.server as server
+from play_store_mcp.client import PlayStoreClientError
+
+PKG = "com.example.app"
+
+_DISCOVERY = json.loads(
+    (
+        Path(googleapiclient.__file__).parent
+        / "discovery_cache"
+        / "documents"
+        / "playdeveloperreporting.v1beta1.json"
+    ).read_text()
+)
+_SCHEMA_PREFIX = "GooglePlayDeveloperReportingV1beta1"
+# metric set name (as used by the client) -> discovery schema stem
+_SCHEMA_STEMS = {
+    "crashrate": "CrashRate",
+    "anrrate": "AnrRate",
+    "stuckbackgroundwakelockrate": "StuckBackgroundWakelockRate",
+    "excessivewakeuprate": "ExcessiveWakeupRate",
+    "slowstartrate": "SlowStartRate",
+    "slowrenderingrate": "SlowRenderingRate",
+    "lmkrate": "LmkRate",
+    "errorcounts": "ErrorCount",
+    "anonrssandswapmemoryusage": "AnonRssAndSwapMemoryUsage",
+    "bitmapmemoryusage": "BitmapMemoryUsage",
+}
+
+
+def _section(desc: str, title: str) -> list[str]:
+    m = re.search(r"\*\*" + title + r":?\*\*(.*?)(\*\*[A-Z][^*]*:?\*\*|$)", desc, re.S)
+    return re.findall(r"\* `(\w+)`", m.group(1)) if m else []
+
+
+def _discovery_set(name: str) -> dict[str, list[str]]:
+    desc = _DISCOVERY["schemas"][f"{_SCHEMA_PREFIX}{_SCHEMA_STEMS[name]}MetricSet"]["description"]
+    agg = re.findall(
+        r"\* (HOURLY|DAILY)",
+        re.search(r"\*\*Supported aggregation periods:\*\*(.*?)\*\*", desc, re.S).group(1),
+    )
+    return {
+        "metrics": _section(desc, "Supported metrics"),
+        "dimensions": _section(desc, "Supported dimensions"),
+        "required": _section(desc, "Required dimension"),
+        "aggregation": agg,
+    }
+
+
+def _query_resource_pattern(name: str) -> str:
+    res = _DISCOVERY["resources"]["vitals"]["resources"]
+    node = res["errors"]["resources"]["counts"] if name == "errorcounts" else res[name]
+    return node["methods"]["query"]["parameters"]["name"]["pattern"]
+
+
+def _mock_service(pages: list[dict[str, Any]] | None = None, freshness: dict | None = None):
+    """Service whose every vitals metric-set resource shares one query/get mock."""
+    service = MagicMock()
+    resource = MagicMock()
+    pages = pages if pages is not None else [{"rows": []}]
+    resource.query.return_value.execute.side_effect = list(pages)
+    resource.get.return_value.execute.return_value = freshness or {}
+    vitals = service.vitals.return_value
+    for attr in _SCHEMA_STEMS:
+        if attr != "errorcounts":
+            getattr(vitals, attr).return_value = resource
+    vitals.errors.return_value.counts.return_value = resource
+    return service, resource
+
+
+def _client(service: MagicMock) -> rc.ReportingClient:
+    client = rc.ReportingClient(credentials_json={})
+    client._service = service
+    return client
+
+
+# ---------------------------------------------------------------------------
+# Discovery surface: what the legacy query_* helpers send must exist
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("method", "metric_set"),
+    [
+        ("query_crash_rate", "crashrate"),
+        ("query_anr_rate", "anrrate"),
+        ("query_wakelock_rate", "stuckbackgroundwakelockrate"),
+        ("query_wakeup_rate", "excessivewakeuprate"),
+    ],
+)
+def test_legacy_queries_only_send_names_from_discovery(method, metric_set):
+    service, resource = _mock_service()
+    getattr(_client(service), method)(PKG, days=3)
+    kwargs = resource.query.call_args.kwargs
+    disc = _discovery_set(metric_set)
+    assert set(kwargs["body"]["metrics"]) <= set(disc["metrics"]), kwargs["body"]["metrics"]
+    assert set(kwargs["body"]["dimensions"]) <= set(disc["dimensions"])
+    assert re.match(_query_resource_pattern(metric_set), kwargs["name"])
+
+
+@pytest.mark.parametrize("name", sorted(_SCHEMA_STEMS))
+def test_metric_set_specs_match_discovery(name):
+    spec = rc.METRIC_SETS[name]
+    disc = _discovery_set(name)
+    assert set(spec.metrics) <= set(disc["metrics"])
+    assert set(spec.default_metrics) <= set(spec.metrics)
+    assert set(spec.dimensions) <= set(disc["dimensions"])
+    assert list(spec.required_dimensions) == disc["required"]
+    assert set(spec.aggregation_periods) <= set(disc["aggregation"])
+    assert re.match(_query_resource_pattern(name), f"apps/{PKG}/{spec.resource_id}")
+    # Every rate set exposes the user-weighted variants Play thresholds use.
+    weighted = [m for m in disc["metrics"] if m.endswith("UserWeighted")]
+    assert set(weighted) <= set(spec.metrics)
+
+
+def test_every_discovery_metric_set_is_covered():
+    schemas = {
+        k[len(_SCHEMA_PREFIX) : -len("MetricSet")]
+        for k in _DISCOVERY["schemas"]
+        if k.startswith(_SCHEMA_PREFIX) and k.endswith("MetricSet")
+    }
+    assert schemas == set(_SCHEMA_STEMS.values())
+
+
+# ---------------------------------------------------------------------------
+# query_metric_set behaviour
+# ---------------------------------------------------------------------------
+
+
+def test_pagination_follows_next_page_token():
+    service, resource = _mock_service(
+        pages=[
+            {"rows": [{"metrics": []}] * 2, "nextPageToken": "t1"},
+            {"rows": [{"metrics": []}] * 3},
+        ]
+    )
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=10)
+    assert len(out["rows"]) == 5
+    assert out["truncated"] is False
+    bodies = [c.kwargs["body"] for c in resource.query.call_args_list]
+    assert "pageToken" not in bodies[0]
+    assert bodies[1]["pageToken"] == "t1"
+    assert bodies[0]["pageSize"] == 10
+    assert bodies[1]["pageSize"] == 8  # only what is still needed
+
+
+def test_max_rows_truncates_and_flags():
+    service, resource = _mock_service(
+        pages=[{"rows": [{"metrics": []}] * 4, "nextPageToken": "more"}]
+    )
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=4)
+    assert len(out["rows"]) == 4
+    assert out["truncated"] is True
+    assert resource.query.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("metric_set", "required"), [("slowstartrate", "startType"), ("errorcounts", "reportType")]
+)
+def test_required_dimension_is_added(metric_set, required):
+    service, resource = _mock_service()
+    out = _client(service).query_metric_set(PKG, metric_set, dimensions=["apiLevel"])
+    dims = resource.query.call_args.kwargs["body"]["dimensions"]
+    assert dims[0] == required
+    assert "apiLevel" in dims
+    assert out["dimensions"] == dims
+
+
+def test_dimensions_and_filters_are_sent():
+    service, resource = _mock_service()
+    _client(service).query_metric_set(
+        PKG,
+        "anrrate",
+        dimensions=["countryCode", "deviceModel"],
+        filters={"countryCode": "VN", "deviceModel": "google/coral"},
+        version_code="1500",
+        user_cohort="APP_TESTERS",
+    )
+    body = resource.query.call_args.kwargs["body"]
+    assert body["dimensions"] == ["countryCode", "deviceModel"]
+    assert 'countryCode = "VN"' in body["filter"]
+    assert 'deviceModel = "google/coral"' in body["filter"]
+    assert 'versionCode = "1500"' in body["filter"]
+    assert body["userCohort"] == "APP_TESTERS"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"metric_set": "nope"},
+        {"metric_set": "crashrate", "metrics": ["stuckBackgroundWakelockRate"]},
+        {"metric_set": "crashrate", "dimensions": ["issueId"]},
+        {"metric_set": "errorcounts", "dimensions": ["countryCode"]},
+        {"metric_set": "slowstartrate", "aggregation_period": "HOURLY"},
+        {
+            "metric_set": "crashrate",
+            "aggregation_period": "HOURLY",
+            "metrics": ["crashRate28dUserWeighted"],
+        },
+        {"metric_set": "errorcounts", "user_cohort": "OS_PUBLIC"},
+        {"metric_set": "crashrate", "user_cohort": "EVERYONE"},
+        {"metric_set": "crashrate", "version_code": '1" OR versionCode = "2'},
+        {"metric_set": "crashrate", "filters": {"countryCode": 'VN" OR "1"="1'}},
+        {"metric_set": "crashrate", "filters": {"issueId": "x"}},
+    ],
+)
+def test_invalid_input_is_rejected_before_any_api_call(kwargs):
+    service, resource = _mock_service()
+    with pytest.raises(PlayStoreClientError):
+        _client(service).query_metric_set(PKG, **kwargs)
+    resource.query.assert_not_called()
+
+
+def test_end_time_comes_from_freshness():
+    fresh = {
+        "freshnessInfo": {
+            "freshnesses": [
+                {
+                    "aggregationPeriod": "HOURLY",
+                    "latestEndTime": {"year": 2026, "month": 1, "day": 9, "hours": 5},
+                },
+                {
+                    "aggregationPeriod": "DAILY",
+                    "latestEndTime": {
+                        "year": 2026,
+                        "month": 1,
+                        "day": 10,
+                        "timeZone": {"id": "America/Los_Angeles"},
+                    },
+                },
+            ]
+        }
+    }
+    service, resource = _mock_service(freshness=fresh)
+    _client(service).query_metric_set(PKG, "lmkrate", days=3)
+    spec = resource.query.call_args.kwargs["body"]["timelineSpec"]
+    assert spec["endTime"] == {
+        "year": 2026,
+        "month": 1,
+        "day": 10,
+        "timeZone": {"id": "America/Los_Angeles"},
+    }
+    assert spec["startTime"]["day"] == 7
+    resource.get.assert_called_once_with(name=f"apps/{PKG}/lmkRateMetricSet")
+
+
+def test_hourly_timeline_uses_utc_hours():
+    fresh = {
+        "freshnessInfo": {
+            "freshnesses": [
+                {
+                    "aggregationPeriod": "HOURLY",
+                    "latestEndTime": {"year": 2026, "month": 1, "day": 9, "hours": 5},
+                }
+            ]
+        }
+    }
+    service, resource = _mock_service(freshness=fresh)
+    _client(service).query_metric_set(PKG, "crashrate", days=1, aggregation_period="hourly")
+    spec = resource.query.call_args.kwargs["body"]["timelineSpec"]
+    assert spec["aggregationPeriod"] == "HOURLY"
+    assert spec["endTime"] == {
+        "year": 2026,
+        "month": 1,
+        "day": 9,
+        "hours": 4,
+        "timeZone": {"id": "UTC"},
+    }
+    assert spec["startTime"]["day"] == 8
+
+
+def test_hourly_default_metrics_drop_user_weighted():
+    service, resource = _mock_service()
+    out = _client(service).query_metric_set(PKG, "anrrate", aggregation_period="HOURLY")
+    sent = resource.query.call_args.kwargs["body"]["metrics"]
+    assert sent == ["anrRate", "userPerceivedAnrRate", "distinctUsers"]
+    assert out["metrics"] == sent
+
+
+def test_freshness_failure_falls_back_to_yesterday():
+    service, resource = _mock_service()
+    resp = MagicMock()
+    resp.status = 403
+    resource.get.return_value.execute.side_effect = HttpError(resp=resp, content=b"denied")
+    out = _client(service).query_metric_set(PKG, "crashrate", days=2)
+    assert "endTime" in out["timelineSpec"]
+    resource.query.assert_called_once()
+
+
+def test_query_http_error_becomes_client_error():
+    service, resource = _mock_service()
+    resp = MagicMock()
+    resp.status = 400
+    resource.query.return_value.execute.side_effect = HttpError(resp=resp, content=b"bad")
+    with pytest.raises(PlayStoreClientError, match="Failed to query crashrate"):
+        _client(service).query_metric_set(PKG, "crashrate")
+
+
+def test_parse_rows_keeps_every_dimension():
+    rows = rc._parse_reporting_rows(
+        [
+            {
+                "startTime": {"year": 2026, "month": 1, "day": 1},
+                "dimensions": [
+                    {"dimension": "countryCode", "stringValue": "VN"},
+                    {"dimension": "deviceRamBucket", "int64Value": "4096"},
+                ],
+                "metrics": [{"metric": "crashRate", "decimalValue": {"value": "0.01"}}],
+            }
+        ]
+    )
+    assert rows == [
+        {
+            "date": {"year": 2026, "month": 1, "day": 1},
+            "versionCode": None,
+            "countryCode": "VN",
+            "deviceRamBucket": "4096",
+            "crashRate": 0.01,
+        }
+    ]
+
+
+# ---------------------------------------------------------------------------
+# anomalies / apps
+# ---------------------------------------------------------------------------
+
+
+def test_list_anomalies_pages_and_filters():
+    service = MagicMock()
+    lst = service.anomalies.return_value.list
+    lst.return_value.execute.side_effect = [
+        {"anomalies": [{"name": "a1"}], "nextPageToken": "n"},
+        {"anomalies": [{"name": "a2"}]},
+    ]
+    out = _client(service).list_anomalies(PKG, days=7, max_results=500)
+    assert [a["name"] for a in out["anomalies"]] == ["a1", "a2"]
+    first, second = (c.kwargs for c in lst.call_args_list)
+    assert first["parent"] == f"apps/{PKG}"
+    assert first["pageSize"] == 100  # API max
+    assert first["filter"].startswith('activeBetween("') and first["filter"].endswith(
+        ", UNBOUNDED)"
+    )
+    assert second["pageToken"] == "n"
+
+
+def test_list_anomalies_without_days_has_no_filter():
+    service = MagicMock()
+    lst = service.anomalies.return_value.list
+    lst.return_value.execute.return_value = {"anomalies": []}
+    _client(service).list_anomalies(PKG, days=None)
+    assert "filter" not in lst.call_args.kwargs
+
+
+def test_fetch_release_filter_options_and_search_apps():
+    service = MagicMock()
+    apps = service.apps.return_value
+    apps.fetchReleaseFilterOptions.return_value.execute.return_value = {"tracks": []}
+    apps.search.return_value.execute.return_value = {"apps": [{"packageName": PKG}]}
+    client = _client(service)
+    assert client.fetch_release_filter_options(PKG) == {"tracks": []}
+    apps.fetchReleaseFilterOptions.assert_called_once_with(name=f"apps/{PKG}")
+    assert client.search_apps()["apps"] == [{"packageName": PKG}]
+
+
+# ---------------------------------------------------------------------------
+# Server tools
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_reporting():
+    client = MagicMock()
+    client.query_metric_set.return_value = {
+        "metricSet": "x",
+        "metrics": [],
+        "dimensions": ["versionCode"],
+        "timelineSpec": {},
+        "rows": [],
+        "truncated": False,
+    }
+    with patch.object(server, "get_reporting_client_from_context", return_value=client):
+        yield client
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "metric_set", "expected_filters"),
+    [
+        ("get_slow_start_rate", {"start_type": "cold"}, "slowstartrate", {"startType": "COLD"}),
+        ("get_slow_rendering_rate", {}, "slowrenderingrate", {}),
+        ("get_lmk_rate", {}, "lmkrate", {}),
+        ("get_error_counts", {"report_type": "crash"}, "errorcounts", {"reportType": "CRASH"}),
+        ("get_error_counts", {"report_type": "anr"}, "errorcounts", {"reportType": "ANR"}),
+        (
+            "get_error_counts",
+            {"report_type": "APPLICATION_NOT_RESPONDING"},
+            "errorcounts",
+            {"reportType": "ANR"},
+        ),
+        ("get_memory_usage", {"memory_type": "bitmap"}, "bitmapmemoryusage", {}),
+        ("get_memory_usage", {}, "anonrssandswapmemoryusage", {}),
+    ],
+)
+def test_vitals_tools_route_to_metric_sets(
+    fake_reporting, tool, args, metric_set, expected_filters
+):
+    out = getattr(server, tool)(PKG, **args)
+    call = fake_reporting.query_metric_set.call_args
+    assert call.args == (PKG, metric_set)
+    assert (call.kwargs["filters"] or {}) == expected_filters
+    assert out["packageName"] == PKG
+    assert "truncated" in out
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("get_slow_start_rate", {"start_type": "LUKEWARM"}),
+        ("get_error_counts", {"report_type": "HANG"}),
+        ("get_memory_usage", {"memory_type": "heap"}),
+        ("query_vitals", {"metric_set": "battery"}),
+    ],
+)
+def test_vitals_tools_reject_bad_enums(fake_reporting, tool, args):
+    with pytest.raises(PlayStoreClientError):
+        getattr(server, tool)(PKG, **args)
+    fake_reporting.query_metric_set.assert_not_called()
+
+
+def test_new_vitals_tools_work_in_read_only_mode(monkeypatch, fake_reporting):
+    monkeypatch.setattr(server, "READ_ONLY", True)
+    fake_reporting.list_anomalies.return_value = {"anomalies": [], "truncated": False}
+    fake_reporting.search_apps.return_value = {"apps": [], "truncated": False}
+    fake_reporting.fetch_release_filter_options.return_value = {"tracks": []}
+    assert "error" not in server.query_vitals(PKG, "crashrate")
+    assert server.list_vitals_anomalies(PKG)["totalAnomalies"] == 0
+    assert server.list_reporting_apps()["apps"] == []
+    assert server.get_release_filter_options(PKG) == {"tracks": []}
+
+
+async def test_new_vitals_tools_are_annotated_read_only():
+    tools = {t.name: t for t in await server.mcp.list_tools()}
+    for name in (
+        "query_vitals",
+        "get_slow_start_rate",
+        "get_slow_rendering_rate",
+        "get_lmk_rate",
+        "get_error_counts",
+        "get_memory_usage",
+        "list_vitals_anomalies",
+        "list_reporting_apps",
+        "get_release_filter_options",
+    ):
+        assert tools[name].annotations.readOnlyHint is True, name

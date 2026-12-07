@@ -34,7 +34,13 @@ from play_store_mcp.client import (
     PlayStoreClientError,
 )
 from play_store_mcp.crashlytics_client import CrashlyticsClient
-from play_store_mcp.reporting_client import ReportingClient, _parse_reporting_rows
+from play_store_mcp.reporting_client import (
+    DEFAULT_MAX_ROWS,
+    METRIC_SETS,
+    START_TYPES,
+    ReportingClient,
+    _parse_reporting_rows,
+)
 
 # Configure structured logging to stderr (stdout is reserved for MCP JSON-RPC)
 log_level = os.environ.get("PLAY_STORE_MCP_LOG_LEVEL", "INFO")
@@ -793,6 +799,333 @@ def get_wakeup_rate(
     raw = client.query_wakeup_rate(package_name, days, version_code or None)
     rows = _parse_reporting_rows(raw.get("rows", []))
     return {"packageName": package_name, "periodDays": days, "rows": rows}
+
+
+def _vitals_result(package_name: str, days: int, raw: dict[str, Any]) -> dict[str, Any]:
+    """Shape a ReportingClient.query_metric_set result for a tool response."""
+    rows = _parse_reporting_rows(raw.get("rows", []))
+    return {
+        "packageName": package_name,
+        "periodDays": days,
+        "metricSet": raw.get("metricSet"),
+        "metrics": raw.get("metrics"),
+        "dimensions": raw.get("dimensions"),
+        "timelineSpec": raw.get("timelineSpec"),
+        "rowCount": len(rows),
+        "truncated": raw.get("truncated", False),
+        "rows": rows,
+    }
+
+
+_DIMENSIONS_DOC = (
+    "Dimensions to slice by (default ['versionCode']); e.g. countryCode, deviceModel, "
+    "deviceBrand, apiLevel, deviceRamBucket, deviceType. Each extra dimension multiplies rows."
+)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def query_vitals(
+    package_name: str,
+    metric_set: str,
+    metrics: list[str] | None = None,
+    dimensions: list[str] | None = None,
+    days: int = 7,
+    aggregation_period: str = "DAILY",
+    filters: dict[str, str] | None = None,
+    version_code: str = "",
+    user_cohort: str = "",
+    max_rows: int = DEFAULT_MAX_ROWS,
+) -> dict[str, Any]:
+    """Query any Android Vitals metric set with chosen metrics, dimensions and filters.
+
+    Metric sets: crashrate, anrrate, stuckbackgroundwakelockrate,
+    excessivewakeuprate, slowstartrate (always sliced by startType),
+    slowrenderingrate (games only), lmkrate, errorcounts (always sliced by reportType:
+    CRASH, ANR, NON_FATAL),
+    anonrssandswapmemoryusage, bitmapmemoryusage. Rate sets include the
+    7d/28d user-weighted variants (e.g. userPerceivedCrashRate28dUserWeighted,
+    the value Play compares with the bad-behavior threshold). Pages through
+    nextPageToken up to max_rows and reports truncated=true when more exist.
+    Data lags ~1-2 days; the end of the window is the metric set's freshness.
+
+    Args:
+        package_name: App package name
+        metric_set: One of the metric sets above
+        metrics: Metrics to return (default: all for the set)
+        dimensions: Dimensions to slice by (default ['versionCode']). Rate/memory
+            sets: apiLevel, versionCode, deviceModel, deviceBrand, deviceType,
+            countryCode, deviceRamBucket, deviceSoc*/Cpu*/Gpu* make/model,
+            deviceScreenSize, deviceScreenDpi; memory sets add processName,
+            appState; errorcounts adds issueId (no countryCode/deviceBrand)
+        days: Past days to include (default 7, max 365)
+        aggregation_period: DAILY (default) or HOURLY (crashrate, anrrate, errorcounts only;
+            HOURLY has no *UserWeighted metrics, they are dropped from the default)
+        filters: Equality filters, e.g. {"countryCode": "VN", "deviceType": "PHONE"}
+        version_code: Optional version code filter
+        user_cohort: Optional OS_PUBLIC (default), APP_TESTERS or OS_BETA (not errorcounts)
+        max_rows: Max rows across pages (default 1000, max 100000)
+    """
+    if metric_set not in METRIC_SETS:
+        raise PlayStoreClientError(
+            f"Unknown metric set {metric_set!r}; choose one of: {', '.join(METRIC_SETS)}"
+        )
+    client = get_reporting_client_from_context()
+    raw = client.query_metric_set(
+        package_name,
+        metric_set,
+        metrics=metrics,
+        dimensions=dimensions,
+        days=days,
+        aggregation_period=aggregation_period,
+        filters=filters,
+        version_code=version_code or None,
+        user_cohort=user_cohort or None,
+        max_rows=max_rows,
+    )
+    return _vitals_result(package_name, max(1, min(days, 365)), raw)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_slow_start_rate(
+    package_name: str,
+    days: int = 7,
+    version_code: str = "",
+    start_type: str = "",
+    dimensions: list[str] | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
+) -> dict[str, Any]:
+    """Fetch slow app start rate (slowStartRate + 7d/28d user-weighted) from Android Vitals.
+
+    Always sliced by startType (HOT, WARM, COLD), which the API requires.
+
+    Args:
+        package_name: App package name
+        days: Past days to include (default 7, max 365)
+        version_code: Optional version code filter
+        start_type: Optional filter: HOT, WARM or COLD
+        dimensions: Extra dimensions (default ['versionCode'])
+        max_rows: Max rows across pages (default 1000)
+    """
+    filters: dict[str, str] = {}
+    if start_type:
+        if start_type.upper() not in START_TYPES:
+            raise PlayStoreClientError(
+                f"Invalid start_type {start_type!r}; choose one of: {', '.join(START_TYPES)}"
+            )
+        filters["startType"] = start_type.upper()
+    return query_vitals(
+        package_name,
+        "slowstartrate",
+        dimensions=dimensions,
+        days=days,
+        filters=filters,
+        version_code=version_code,
+        max_rows=max_rows,
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_slow_rendering_rate(
+    package_name: str,
+    days: int = 7,
+    version_code: str = "",
+    dimensions: list[str] | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
+) -> dict[str, Any]:
+    """Fetch slow rendering rate (20 FPS and 30 FPS, + 7d/28d user-weighted) from Android Vitals.
+
+    Games only: for a non-game app the API answers "slowRenderingRateMetricSet
+    resource is only accessible to games".
+
+    Args:
+        package_name: App package name
+        days: Past days to include (default 7, max 365)
+        version_code: Optional version code filter
+        dimensions: Dimensions to slice by (default ['versionCode'])
+        max_rows: Max rows across pages (default 1000)
+    """
+    return query_vitals(
+        package_name,
+        "slowrenderingrate",
+        dimensions=dimensions,
+        days=days,
+        version_code=version_code,
+        max_rows=max_rows,
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_lmk_rate(
+    package_name: str,
+    days: int = 7,
+    version_code: str = "",
+    dimensions: list[str] | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
+) -> dict[str, Any]:
+    """Fetch user-perceived low memory kill (LMK) rate (+ 7d/28d user-weighted).
+
+    Args:
+        package_name: App package name
+        days: Past days to include (default 7, max 365)
+        version_code: Optional version code filter
+        dimensions: Dimensions to slice by (default ['versionCode']); deviceRamBucket is useful here
+        max_rows: Max rows across pages (default 1000)
+    """
+    return query_vitals(
+        package_name,
+        "lmkrate",
+        dimensions=dimensions,
+        days=days,
+        version_code=version_code,
+        max_rows=max_rows,
+    )
+
+
+# Live API values for the reportType dimension/filter are CRASH, ANR and
+# NON_FATAL (verified 2026-12-07); the ErrorType enum spelling
+# APPLICATION_NOT_RESPONDING is rejected with 400, so accept it as an alias.
+_ERROR_REPORT_TYPES = ("CRASH", "ANR", "NON_FATAL")
+_ERROR_REPORT_TYPE_ALIASES = {"APPLICATION_NOT_RESPONDING": "ANR"}
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_error_counts(
+    package_name: str,
+    days: int = 7,
+    report_type: str = "",
+    version_code: str = "",
+    dimensions: list[str] | None = None,
+    aggregation_period: str = "DAILY",
+    max_rows: int = DEFAULT_MAX_ROWS,
+) -> dict[str, Any]:
+    """Fetch absolute error report counts (errorReportCount, distinctUsers).
+
+    Un-normalized counts from vitals.errors.counts, always sliced by
+    reportType. Add "issueId" to dimensions to count per error issue.
+
+    Args:
+        package_name: App package name
+        days: Past days to include (default 7, max 365)
+        report_type: Optional filter: CRASH, ANR or NON_FATAL
+        version_code: Optional version code filter
+        dimensions: Dimensions to slice by (default ['versionCode'])
+        aggregation_period: DAILY (default) or HOURLY
+        max_rows: Max rows across pages (default 1000)
+    """
+    filters: dict[str, str] = {}
+    if report_type:
+        rtype = report_type.upper()
+        rtype = _ERROR_REPORT_TYPE_ALIASES.get(rtype, rtype)
+        if rtype not in _ERROR_REPORT_TYPES:
+            raise PlayStoreClientError(
+                f"Invalid report_type {report_type!r}; choose one of: "
+                f"{', '.join(_ERROR_REPORT_TYPES)}"
+            )
+        filters["reportType"] = rtype
+    return query_vitals(
+        package_name,
+        "errorcounts",
+        dimensions=dimensions,
+        days=days,
+        aggregation_period=aggregation_period,
+        filters=filters,
+        version_code=version_code,
+        max_rows=max_rows,
+    )
+
+
+_MEMORY_SETS = {
+    "anon_rss_and_swap": "anonrssandswapmemoryusage",
+    "bitmap": "bitmapmemoryusage",
+}
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_memory_usage(
+    package_name: str,
+    memory_type: str = "anon_rss_and_swap",
+    days: int = 7,
+    version_code: str = "",
+    dimensions: list[str] | None = None,
+    max_rows: int = DEFAULT_MAX_ROWS,
+) -> dict[str, Any]:
+    """Fetch memory usage percentiles (P50/P75/P90/P95/P99) from Android Vitals.
+
+    Args:
+        package_name: App package name
+        memory_type: "anon_rss_and_swap" (default) or "bitmap"
+        days: Past days to include (default 7, max 365)
+        version_code: Optional version code filter
+        dimensions: Dimensions to slice by (default ['versionCode']); also processName, appState
+        max_rows: Max rows across pages (default 1000)
+    """
+    metric_set = _MEMORY_SETS.get(memory_type)
+    if metric_set is None:
+        raise PlayStoreClientError(
+            f"Invalid memory_type {memory_type!r}; choose one of: {', '.join(_MEMORY_SETS)}"
+        )
+    return query_vitals(
+        package_name,
+        metric_set,
+        dimensions=dimensions,
+        days=days,
+        version_code=version_code,
+        max_rows=max_rows,
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_vitals_anomalies(
+    package_name: str,
+    days: int = 30,
+    max_results: int = 50,
+) -> dict[str, Any]:
+    """List anomalies Play detected in Android Vitals metrics (anomalies.list).
+
+    Each anomaly names the metric set, the metric with its anomalous value,
+    the dimension combination (e.g. a device model or country) and the period.
+
+    Args:
+        package_name: App package name
+        days: Only anomalies active in the last N days (default 30; 0 = all)
+        max_results: Max anomalies to return (default 50, max 1000)
+    """
+    client = get_reporting_client_from_context()
+    raw = client.list_anomalies(package_name, days=days or None, max_results=max_results)
+    return {
+        "packageName": package_name,
+        "periodDays": days or None,
+        "anomalies": raw["anomalies"],
+        "totalAnomalies": len(raw["anomalies"]),
+        "truncated": raw["truncated"],
+    }
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_reporting_apps(max_results: int = 100) -> dict[str, Any]:
+    """List apps this service account can read in the Play Developer Reporting API.
+
+    Useful to confirm the "View app quality data" permission is granted.
+
+    Args:
+        max_results: Max apps to return (default 100, max 1000)
+    """
+    client = get_reporting_client_from_context()
+    return client.search_apps(max_results=max_results)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_release_filter_options(package_name: str) -> dict[str, Any]:
+    """Get the tracks, releases and version codes usable to filter vitals.
+
+    Wraps apps.fetchReleaseFilterOptions; pass a returned version code as
+    version_code (or a filters entry) to the vitals tools.
+
+    Args:
+        package_name: App package name
+    """
+    client = get_reporting_client_from_context()
+    return client.fetch_release_filter_options(package_name)
 
 
 @mcp.tool(annotations=_READ_TOOL)
