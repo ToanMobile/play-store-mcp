@@ -211,6 +211,9 @@ def _review_matches(
 
 # Package names are placed unescaped in resource paths.
 _PACKAGE_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
+# reviews.list pages: 10 x 100 reviews covers a week for most apps and uses
+# at most 10 of the 200 hourly reviews GETs per call.
+MAX_REVIEW_PAGES = 10
 
 
 def _unsafe_track_name_reason(track: str) -> str | None:
@@ -1389,6 +1392,7 @@ class PlayStoreClient:
                 raise PlayStoreClientError(f"{label} must be between 1 and 5, got {stars}")
         if min_stars is not None and max_stars is not None and min_stars > max_stars:
             raise PlayStoreClientError(f"min_stars {min_stars} > max_stars {max_stars}")
+        _validate_package_name(package_name)
         self._logger.info(
             "Fetching reviews",
             package_name=package_name,
@@ -1408,7 +1412,13 @@ class PlayStoreClient:
             )
             per_page = 100 if filtering else min(max_results, 100)
             token: str | None = None
-            while len(reviews) < max_results:
+            seen_tokens: set[str] = set()
+            pages = 0
+            # Each page costs one of the 200 reviews GETs per hour, so a
+            # selective filter must not page forever: cap pages and stop if
+            # Google repeats a token.
+            while len(reviews) < max_results and pages < MAX_REVIEW_PAGES:
+                pages += 1
                 kwargs: dict[str, Any] = {"packageName": package_name, "maxResults": per_page}
                 if translation_language:
                     kwargs["translationLanguage"] = translation_language
@@ -1426,8 +1436,9 @@ class PlayStoreClient:
                     ):
                         reviews.append(review)
                 token = result.get("tokenPagination", {}).get("nextPageToken")
-                if not token:
+                if not token or token in seen_tokens:
                     break
+                seen_tokens.add(token)
 
             return reviews[:max_results]
 

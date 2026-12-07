@@ -116,6 +116,50 @@ def test_review_filter_bounds_rejected_before_api_call(kwargs):
     service.reviews.assert_not_called()
 
 
+def test_review_filter_returns_at_most_max_results():
+    service = _reviews_service(
+        [
+            {
+                "reviews": [_review(str(i), 1) for i in range(5)],
+                "tokenPagination": {"nextPageToken": "p2"},
+            },
+            {"reviews": [_review("x", 1)]},
+        ]
+    )
+    got = _client(service).get_reviews(PKG, max_results=3, max_stars=1)
+    assert [r.review_id for r in got] == ["0", "1", "2"]
+    # Enough matches on page one: page two is never fetched.
+    assert service.reviews.return_value.list.call_count == 1
+
+
+def test_review_paging_stops_on_repeated_token():
+    page = {"reviews": [_review("a", 5)], "tokenPagination": {"nextPageToken": "same"}}
+    service = _reviews_service([page] * 5)
+    got = _client(service).get_reviews(PKG, max_results=50, max_stars=1)
+    assert got == []
+    assert service.reviews.return_value.list.call_count == 2
+
+
+def test_review_paging_is_capped_to_protect_quota():
+    import play_store_mcp.client as client_module
+
+    pages = [
+        {"reviews": [_review(f"r{i}", 5)], "tokenPagination": {"nextPageToken": f"t{i}"}}
+        for i in range(50)
+    ]
+    service = _reviews_service(pages)
+    got = _client(service).get_reviews(PKG, max_results=50, max_stars=1)
+    assert got == []
+    assert service.reviews.return_value.list.call_count == client_module.MAX_REVIEW_PAGES
+
+
+def test_get_reviews_rejects_invalid_package_before_api_call():
+    service = _reviews_service([])
+    with pytest.raises(PlayStoreClientError):
+        _client(service).get_reviews("not a package")
+    service.reviews.assert_not_called()
+
+
 def test_get_reviews_tool_documents_api_limits():
     doc = server.get_reviews.__doc__ or ""
     assert "LAST 7 DAYS" in doc

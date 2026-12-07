@@ -288,6 +288,8 @@ Add to `.kiro/settings/mcp.json`:
 | `halt_release` | Halt a staged rollout |
 | `update_rollout` | Update rollout percentage for a staged release |
 | `get_app_details` | Get app metadata (title, description, etc.) |
+| `list_track_releases` | A track's releases with lifecycle state (DRAFT … PUBLISHED), no edit needed |
+| `get_country_availability` | Countries/regions a track is available in |
 
 ### Store Listings Tools
 
@@ -301,14 +303,21 @@ Add to `.kiro/settings/mcp.json`:
 
 | Tool | Description |
 | --- | --- |
-| `get_reviews` | Fetch recent reviews with optional filters |
+| `get_reviews` | Recent reviews with thumbs, device metadata, original text; filters: `min_stars`, `max_stars`, `version_code`, `unreplied_only` |
 | `reply_to_review` | Reply to a user review |
+
+> **API limits:** `reviews.list` only returns reviews created or edited in the
+> **last 7 days**, only reviews **with text** (star-only ratings never appear),
+> and allows **200 GET requests per hour**. Older reviews and rating history
+> are only in the GCS bulk reports. Install counts and Store listing views
+> are **not available in any Play API**.
 
 ### Subscription Tools
 
 | Tool | Description |
 | --- | --- |
-| `list_subscriptions` | List subscription products for an app |
+| `list_subscriptions` | List subscription products (regional prices summarized; `include_regional_prices=True` for all) |
+| `convert_region_prices` | Convert one price into Play's local price for every region (calculation only) |
 | `get_subscription_status` | Check subscription purchase status |
 | `list_voided_purchases` | List voided purchases |
 

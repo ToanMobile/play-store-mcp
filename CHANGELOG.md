@@ -16,6 +16,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > see three meta-tools (`search`/`get_schema`/`execute`) unless `CODE_MODE=0`
 > is set. See Changed below.
 
+### Added (fork) — Publisher API reads
+- `get_reviews` returns thumbs up/down counts, the reviewer's device metadata
+  (RAM, screen, CPU/GPU) and the original text of translated reviews, and
+  takes `min_stars`, `max_stars`, `version_code` and `unreplied_only`
+  filters (applied while paging, at most 10 pages per call to spare the
+  quota; stops if a page token repeats). Its docs state the API limits: last 7 days
+  only, reviews with text only, 200 GET/hour; install counts and store views
+  are in no Play API.
+- `list_track_releases`: a track's releases with their review/lifecycle
+  state (DRAFT … PUBLISHED), no edit needed (ported from upstream, MIT).
+- `get_country_availability`: countries a track is available in (temporary
+  edit, always deleted).
+- `convert_region_prices`: Play's local price in every region for one
+  price; a calculation, nothing is changed.
+- `list_subscriptions` omits the ~170 per-region prices of each base plan by
+  default (reports `regionalConfigCount`); `include_regional_prices=True`
+  restores them (ported from upstream #190, MIT).
+- Package and track names are validated before any API call.
+
 ### Added (fork) — macOS binary
 - `packaging/macos/build.sh` builds a single-file macOS binary with
   PyInstaller (`build` extra) and smoke-tests it over stdio without

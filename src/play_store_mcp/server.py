@@ -576,7 +576,8 @@ def get_country_availability(package_name: str, track: str = "production") -> di
         track: Track name (default: production)
 
     Returns:
-        countries (regionCode list), restOfWorld and syncWithProduction flags
+        countries (list of {countryCode}), restOfWorld and, when set,
+        syncWithProduction (Google omits false flags)
     """
     client = get_client_from_context()
     return client.get_country_availability(package_name, track)
