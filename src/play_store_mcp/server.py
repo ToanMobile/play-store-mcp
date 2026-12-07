@@ -1107,7 +1107,7 @@ def list_vitals_anomalies(
         "periodDays": days or None,
         "anomalies": raw["anomalies"],
         "totalAnomalies": len(raw["anomalies"]),
-        "truncated": raw["truncated"],
+        **_truncation(raw),
     }
 
 

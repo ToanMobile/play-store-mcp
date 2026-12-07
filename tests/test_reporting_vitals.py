@@ -8,6 +8,7 @@ instead of at runtime.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 from datetime import UTC, datetime
@@ -117,9 +118,27 @@ def test_legacy_queries_only_send_names_from_discovery(method, metric_set):
     getattr(_client(service), method)(PKG, days=3)
     kwargs = resource.query.call_args.kwargs
     disc = _discovery_set(metric_set)
-    assert set(kwargs["body"]["metrics"]) <= set(disc["metrics"]), kwargs["body"]["metrics"]
+    sent = kwargs["body"]["metrics"]
+    assert set(sent) <= set(disc["metrics"]), sent
+    # Exactly the spec's defaults are sent (DAILY keeps the user-weighted ones).
+    assert sent == list(rc.METRIC_SETS[metric_set].default_metrics)
     assert set(kwargs["body"]["dimensions"]) <= set(disc["dimensions"])
     assert re.match(_query_resource_pattern(metric_set), kwargs["name"])
+
+
+def test_legacy_queries_send_the_documented_headline_metrics():
+    expected = {
+        "query_crash_rate": ("crashRate", "userPerceivedCrashRate7dUserWeighted"),
+        "query_anr_rate": ("anrRate", "userPerceivedAnrRate28dUserWeighted"),
+        "query_wakelock_rate": ("stuckBgWakelockRate", "stuckBgWakelockRate28dUserWeighted"),
+        "query_wakeup_rate": ("excessiveWakeupRate", "excessiveWakeupRate7dUserWeighted"),
+    }
+    for method, names in expected.items():
+        service, resource = _mock_service()
+        getattr(_client(service), method)(PKG, days=3)
+        sent = resource.query.call_args.kwargs["body"]["metrics"]
+        for name in names:
+            assert name in sent, (method, name)
 
 
 @pytest.mark.parametrize("name", sorted(_SCHEMA_STEMS))
@@ -255,6 +274,29 @@ def test_invalid_input_is_rejected_before_any_api_call(kwargs):
     resource.query.assert_not_called()
 
 
+def test_conflicting_version_code_is_rejected_before_any_api_call():
+    service, resource = _mock_service()
+    with pytest.raises(PlayStoreClientError, match="conflicts"):
+        _client(service).query_metric_set(
+            PKG, "crashrate", filters={"versionCode": "100"}, version_code="200"
+        )
+    resource.get.assert_not_called()
+    resource.query.assert_not_called()
+    # The same value given both ways is fine.
+    _client(service).query_metric_set(
+        PKG, "crashrate", filters={"versionCode": "100"}, version_code="100"
+    )
+    assert resource.query.call_args.kwargs["body"]["filter"] == 'versionCode = "100"'
+
+
+def test_duplicate_dimensions_are_sent_once():
+    service, resource = _mock_service()
+    _client(service).query_metric_set(
+        PKG, "slowstartrate", dimensions=["versionCode", "versionCode", "startType", "startType"]
+    )
+    assert resource.query.call_args.kwargs["body"]["dimensions"] == ["versionCode", "startType"]
+
+
 def test_int64_filter_values_accept_digits():
     service, resource = _mock_service()
     _client(service).query_metric_set(
@@ -356,6 +398,8 @@ def _forbidden():
         OSError("tls eof"),
         httplib2.ServerNotFoundError("dns"),
         TransportError("token endpoint down"),
+        http.client.IncompleteRead(b"partial"),
+        ValueError("undecodable body"),
     ],
 )
 @pytest.mark.usefixtures("frozen_now")
@@ -533,7 +577,14 @@ def test_pagination_page_budget_is_bounded():
 
 
 @pytest.mark.parametrize(
-    "error", [TimeoutError("slow"), OSError("reset"), httplib2.HttpLib2Error("bad status")]
+    "error",
+    [
+        TimeoutError("slow"),
+        OSError("reset"),
+        httplib2.HttpLib2Error("bad status"),
+        http.client.IncompleteRead(b"partial"),
+        ValueError("undecodable body"),
+    ],
 )
 def test_transport_error_on_first_page_becomes_client_error(error):
     service, resource = _mock_service()
@@ -557,6 +608,31 @@ def test_later_page_failure_keeps_collected_rows():
     assert out["truncated"] is True
     assert out["nextPageToken"] == "p2"
     assert "Stopped after 2" in out["warning"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.IncompleteRead(b"x"),
+        ValueError("undecodable body"),
+        PlayStoreClientError("retries exhausted"),
+    ],
+)
+def test_later_page_non_http_failure_keeps_collected_rows(error):
+    service, _resource = _mock_service(
+        pages=[{"rows": [{"metrics": []}], "nextPageToken": "p2"}, error]
+    )
+    out = _client(service).query_metric_set(PKG, "crashrate", max_rows=100)
+    assert len(out["rows"]) == 1
+    assert out["truncated"] is True
+    assert type(error).__name__ in out["warning"]
+
+
+def test_first_page_client_error_is_not_rewrapped():
+    service, resource = _mock_service()
+    resource.query.return_value.execute.side_effect = PlayStoreClientError("quota")
+    with pytest.raises(PlayStoreClientError, match=r"^quota$"):
+        _client(service).query_metric_set(PKG, "crashrate")
 
 
 def test_anomaly_pagination_stops_on_repeated_token():
@@ -723,6 +799,20 @@ def test_vitals_tools_route_to_metric_sets(
     assert (call.kwargs["filters"] or {}) == expected_filters
     assert out["packageName"] == PKG
     assert "truncated" in out
+
+
+def test_list_vitals_anomalies_reports_truncation_warning():
+    client = MagicMock()
+    client.list_anomalies.return_value = {
+        "anomalies": [{"name": "a"}],
+        "truncated": True,
+        "warning": "Stopped after 1 items: OSError: reset",
+    }
+    with patch.object(server, "get_reporting_client_from_context", return_value=client):
+        out = server.list_vitals_anomalies(PKG)
+    assert out["truncated"] is True
+    assert out["warning"] == "Stopped after 1 items: OSError: reset"
+    assert out["totalAnomalies"] == 1
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ name against that document, so a typo fails the suite instead of the API.
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import threading
@@ -38,9 +39,12 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 # Failures of an API call that are not HttpError: socket/TLS/timeouts
-# (OSError), httplib2 protocol errors and token refresh/transport errors.
+# (OSError), truncated or malformed HTTP responses that httplib2 re-raises
+# (http.client.HTTPException: IncompleteRead, BadStatusLine, ...), httplib2
+# protocol errors and token refresh/transport errors.
 _TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
     OSError,
+    http.client.HTTPException,
     httplib2.HttpLib2Error,
     GoogleAuthError,
 )
@@ -338,7 +342,8 @@ def _validate_query(
         )
     chosen_metrics = _choose_metrics(spec, metric_set, metrics, period)
     allowed_dims = (*spec.required_dimensions, *spec.dimensions)
-    chosen_dims = list(dimensions) if dimensions is not None else ["versionCode"]
+    # dict.fromkeys: drop repeats (order kept); the API rejects duplicates.
+    chosen_dims = list(dict.fromkeys(dimensions)) if dimensions is not None else ["versionCode"]
     _reject_unknown("dimension", metric_set, chosen_dims, allowed_dims)
     for req in spec.required_dimensions:
         if req not in chosen_dims:
@@ -353,6 +358,11 @@ def _validate_query(
     if version_code:
         if not _DIGITS_RE.fullmatch(str(version_code)):
             raise PlayStoreClientError(f"version_code must be digits, got {version_code!r}")
+        earlier = all_filters.get("versionCode")
+        if earlier is not None and str(earlier) != str(version_code):
+            raise PlayStoreClientError(
+                f"version_code {version_code!r} conflicts with filters.versionCode {earlier!r}"
+            )
         all_filters["versionCode"] = str(version_code)
     return spec, chosen_metrics, chosen_dims, period, build_filter(all_filters, allowed_dims)
 
@@ -494,7 +504,7 @@ class ReportingClient:
         """
         try:
             info = self._execute(resource.get(name=name), retry_server_errors=False)
-        except (HttpError, *_TRANSPORT_ERRORS) as e:
+        except (HttpError, PlayStoreClientError, ValueError, *_TRANSPORT_ERRORS) as e:
             self._logger.warning("Freshness lookup failed; falling back", name=name, error=str(e))
             return None
         parsed = _parse_freshness(info, aggregation_period)
@@ -561,9 +571,12 @@ class ReportingClient:
         for _ in range(max_pages):
             try:
                 resp = self._execute(fetch(min(limit - len(pages.items), page_cap), token))
-            except (HttpError, *_TRANSPORT_ERRORS) as e:
+            except (HttpError, PlayStoreClientError, ValueError, *_TRANSPORT_ERRORS) as e:
+                # ValueError: an undecodable response body.
                 reason = e.reason if isinstance(e, HttpError) else f"{type(e).__name__}: {e}"
                 if not pages.items:
+                    if isinstance(e, PlayStoreClientError):
+                        raise
                     self._logger.exception(f"{what} failed", error=str(e))
                     raise PlayStoreClientError(f"Failed to {what}: {reason}") from e
                 self._logger.warning(f"{what}: later page failed; partial result", error=str(e))
