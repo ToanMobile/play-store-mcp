@@ -27,10 +27,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `dist/` only after the smoke test passes, then writes `<binary>.sha256`.
   The smoke test has timeouts, an isolated empty `HOME`/gcloud config, and
   checks that read-only mode blocks a write tool.
-- `install.sh` verifies the SHA-256 (`--sha256` or the `.sha256` file;
-  `--skip-checksum` to opt out) before clearing quarantine, resolves a
-  relative install dir to an absolute path, JSON-escapes it in the printed
-  config, and exits 2 on usage errors or a missing file, 3 on a mismatch.
+- `install.sh` verifies the SHA-256 (`--sha256`, which takes precedence, or
+  the `.sha256` file; `--skip-checksum` to opt out) of a private staged copy
+  and installs that same copy atomically (temp file + rename), so the file
+  cannot be swapped after the check and a client never starts a half-copied
+  binary. It refuses a target that is a directory, handles paths starting
+  with `-`, ignores `CDPATH`, resolves a relative install dir to an absolute
+  path, JSON-escapes it in the printed config, and exits 2 on usage errors or
+  a missing file, 3 on a mismatch. A sidecar `.sha256` only proves
+  integrity; only `--sha256` from a trusted channel proves authenticity.
+- `build.sh` publishes atomically: old checksum removed, then binary and new
+  checksum renamed into place, so a binary never sits next to a wrong
+  checksum. The smoke test runs the server in an empty temp HOME/TMPDIR/cwd
+  with the GCE metadata probe off, requires a real read-only refusal, and
+  exits 1 on any failed check.
 
 ### Added (fork) — Android Vitals
 - Every metric set of the Play Developer Reporting API v1beta1 is now

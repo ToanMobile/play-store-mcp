@@ -6,14 +6,20 @@ Checks that the binary starts an MCP server, lists the classic tool surface,
 dispatches a read tool call (which must fail cleanly with the
 missing-credentials message, proving the call reached the server code), that
 read-only mode blocks a write tool, and that code-mode exposes its three
-meta-tools. Every step has a timeout. The server runs with an empty temporary
-HOME and gcloud config dir, so no credentials on this machine can leak in.
-Exits non-zero on any failure.
+meta-tools. Every step has a timeout.
+
+The server runs isolated from this machine's credentials: an empty temporary
+directory is its HOME, gcloud config dir, TMPDIR (so a killed onefile binary's
+unpack directory is cleaned up too) and working directory (so no .env or key
+file in the repo is picked up), and the GCE metadata server probe is disabled.
+
+Exit status: 0 all checks passed, 1 a check failed, 2 usage error.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -22,6 +28,7 @@ from pathlib import Path
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
+from mcp.shared.exceptions import MCPError
 
 MIN_TOOLS = 100
 CODE_MODE_TOOLS = {"search", "get_schema", "execute"}
@@ -29,17 +36,30 @@ INIT_TIMEOUT_S = 60.0  # first launch unpacks the onefile archive
 CALL_TIMEOUT_S = 30.0
 TOTAL_TIMEOUT_S = 180.0
 READ_ONLY_MARKER = "read-only mode"
+NO_CREDENTIALS_MARKER = "No credentials"
+
+# What a broken binary or a dead server can raise through the MCP client:
+# protocol/connection errors, a failed spawn, client-side runtime errors and
+# task-group failures wrapping any of those.
+_SERVER_FAILURES: tuple[type[BaseException], ...] = (
+    MCPError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    ExceptionGroup,
+)
 
 
 def _env(code_mode: str, home: str) -> dict[str, str]:
-    # Deliberately no GOOGLE_* variables and an empty HOME / gcloud config, so
-    # Application Default Credentials cannot be found: the smoke test must not
-    # need (or touch) a key.
+    # Deliberately no GOOGLE_* variables, an empty HOME / gcloud config and no
+    # metadata server, so Application Default Credentials cannot be found:
+    # the smoke test must not need (or touch) a key.
     return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": home,
         "CLOUDSDK_CONFIG": str(Path(home) / "gcloud"),
-        "TMPDIR": tempfile.gettempdir(),
+        "TMPDIR": home,
+        "NO_GCE_CHECK": "True",
         "CODE_MODE": code_mode,
         "PLAY_STORE_MCP_READ_ONLY": "1",
     }
@@ -47,7 +67,10 @@ def _env(code_mode: str, home: str) -> dict[str, str]:
 
 def _client(binary: str, code_mode: str, home: str) -> Client:
     transport = StdioTransport(
-        command=binary, args=["--transport", "stdio"], env=_env(code_mode, home)
+        command=binary,
+        args=["--transport", "stdio"],
+        env=_env(code_mode, home),
+        cwd=home,
     )
     return Client(transport, timeout=CALL_TIMEOUT_S, init_timeout=INIT_TIMEOUT_S)
 
@@ -55,6 +78,28 @@ def _client(binary: str, code_mode: str, home: str) -> Client:
 def _text(result: object) -> str:
     content = getattr(result, "content", None) or []
     return getattr(content[0], "text", "") if content else ""
+
+
+def _blocked_by_read_only(result: object) -> bool:
+    """True if a tool result is the server's read-only refusal.
+
+    Either a tool error, or a structured ``{"error": "...read-only mode..."}``
+    result (this server's convention), mentioning read-only mode. A success
+    that merely mentions read-only mode elsewhere does not count.
+    """
+    text = _text(result)
+    if getattr(result, "is_error", False):
+        return READ_ONLY_MARKER in text
+    data = getattr(result, "structured_content", None)
+    if data is None:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return False
+    if isinstance(data, dict) and set(data) == {"result"}:
+        data = data["result"]
+    error = data.get("error") if isinstance(data, dict) else None
+    return isinstance(error, str) and READ_ONLY_MARKER in error
 
 
 async def _check_classic(binary: str, home: str, errors: list[str]) -> None:
@@ -69,7 +114,7 @@ async def _check_classic(binary: str, home: str, errors: list[str]) -> None:
             "validate_package_name", {"package_name": "com.example.app"}, raise_on_error=False
         )
         text = _text(result)
-        if not result.is_error or "No credentials" not in text:
+        if not result.is_error or NO_CREDENTIALS_MARKER not in text:
             errors.append(f"tool dispatch did not reach the server: {text[:200]!r}")
 
         result = await client.call_tool(
@@ -77,9 +122,8 @@ async def _check_classic(binary: str, home: str, errors: list[str]) -> None:
             {"package_name": "com.example.app", "review_id": "smoke", "reply_text": "smoke"},
             raise_on_error=False,
         )
-        text = _text(result)
-        if READ_ONLY_MARKER not in text:
-            errors.append(f"read-only mode did not block a write tool: {text[:200]!r}")
+        if not _blocked_by_read_only(result):
+            errors.append(f"read-only mode did not block a write tool: {_text(result)[:200]!r}")
     print(f"classic surface: {len(tools)} tools, ready in {ready:.2f}s")
 
 
@@ -107,15 +151,16 @@ def run(binary: str, total_timeout: float = TOTAL_TIMEOUT_S) -> list[str]:
         return asyncio.run(asyncio.wait_for(_check(binary), timeout=total_timeout))
     except TimeoutError:
         return [f"timed out after {total_timeout:.0f}s"]
-    except Exception as exc:  # noqa: BLE001 - any crash is a smoke failure
-        return [f"{type(exc).__name__}: {exc}"]
+    except _SERVER_FAILURES as exc:
+        return [f"server failed: {type(exc).__name__}: {exc}"]
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    errors = run(sys.argv[1])
+    errors = run(args[0])
     for err in errors:
         print(f"SMOKE FAIL: {err}", file=sys.stderr)
     if not errors:

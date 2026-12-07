@@ -128,6 +128,7 @@ ignore = [
     "S106",    # hardcoded passwords in test fixtures
     "PLC0415", # imports inside test functions (intentional for test isolation)
     "BLE001",  # blind except in test scripts
+    "S603",    # subprocess with fixed argv: tests run the repo's own scripts
     "C901",    # complexity in test scripts
     "PLR0912", # too many branches in test scripts
     "PLR0915", # too many statements in test scripts

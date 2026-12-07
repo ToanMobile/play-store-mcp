@@ -34,7 +34,7 @@ def _run_validator(func: str, value: str) -> subprocess.CompletedProcess[str]:
         "require_valid_package_name"
     )
     assert BASH is not None
-    return subprocess.run(  # noqa: S603 - fixed interpreter, value passed as argv
+    return subprocess.run(
         [BASH, "-c", f'{helpers}\n{func} "$1"', "bash", value],
         capture_output=True,
         text=True,
@@ -45,7 +45,7 @@ def _run_validator(func: str, value: str) -> subprocess.CompletedProcess[str]:
 
 def test_script_syntax_is_valid() -> None:
     assert BASH is not None
-    result = subprocess.run(  # noqa: S603
+    result = subprocess.run(
         [BASH, "-n", str(SCRIPT)], capture_output=True, text=True, check=False, timeout=10
     )
     assert result.returncode == 0, result.stderr
@@ -116,7 +116,7 @@ def test_xapk_with_symlink_is_rejected_before_any_adb_use() -> None:
 def test_symlink_guard_detects_links(tmp_path: Path) -> None:
     (tmp_path / "x.obb").symlink_to("/etc/hosts")
     assert BASH is not None
-    out = subprocess.run(  # noqa: S603 - fixed interpreter and script
+    out = subprocess.run(
         [
             BASH,
             "-c",

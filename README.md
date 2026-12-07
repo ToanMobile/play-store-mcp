@@ -65,9 +65,13 @@ and code-mode. The smoke test runs without credentials, with an empty
 temporary `HOME`, and every step has a timeout. A `<binary>.sha256` file is
 written next to the binary.
 
-`install.sh` checks the SHA-256 (`--sha256 HEX`, or the `.sha256` file next to
-the binary; `--skip-checksum` to install without one), copies the binary with
-mode 0755 and prints the `.mcp.json` entry to use, with read-only mode on.
+`install.sh` copies the binary to a private staging directory and checks
+that copy's SHA-256 (`--sha256 HEX`, or else the `.sha256` file next to the
+binary; `--skip-checksum` to install without one), then installs exactly that
+copy atomically with mode 0755 and prints the `.mcp.json` entry to use, with
+read-only mode on. Only a `--sha256` taken from a channel you trust proves
+the binary is genuine; a `.sha256` file downloaded alongside it only proves
+the download is intact.
 The binary is about 56 MB, **ad-hoc signed and not notarized**: `install.sh`
 removes the quarantine flag a browser download adds, otherwise Gatekeeper
 blocks it (or right-click → Open once). Startup is about 2 s (it unpacks

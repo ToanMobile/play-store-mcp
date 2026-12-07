@@ -62,7 +62,7 @@ def test_credentials_endpoint():
     # child). Run via the current interpreter so the console script need not
     # be on PATH.
     log_fd, log_path = tempfile.mkstemp(prefix="play-store-mcp-", suffix=".log")
-    process = subprocess.Popen(  # noqa: S603
+    process = subprocess.Popen(
         [
             sys.executable,
             "-m",

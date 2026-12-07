@@ -9,22 +9,34 @@
 # <binary>.sha256 file that install.sh checks. The binary is ad-hoc signed by
 # PyInstaller; it is not notarized.
 #
-# The binary is built in a temporary directory and only moved to OUT_DIR after
-# the smoke test passes, so OUT_DIR never holds an untested build.
+# The binary is built and hashed in a temporary directory and published to
+# OUT_DIR only after the smoke test passes. Publishing removes the old
+# checksum first, then renames the new binary and its checksum into place
+# (both are staged inside OUT_DIR, so each rename is atomic): an interrupted
+# publish leaves a binary without a checksum, which install.sh refuses, never
+# a binary next to the wrong checksum.
 set -euo pipefail
+unset CDPATH  # `cd relative` must not resolve elsewhere or print a path
 
 [[ "$(uname -s)" == "Darwin" ]] || { echo "build.sh: macOS only" >&2; exit 2; }
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${1:-$ROOT/dist}"
-mkdir -p "$OUT"
-OUT="$(cd "$OUT" && pwd)"  # absolute before we cd into the repo
+case "$OUT" in -*) OUT="./$OUT" ;; esac
+mkdir -p -- "$OUT"
+OUT="$(cd -- "$OUT" && pwd)"  # absolute before we cd into the repo
 ARCH="$(uname -m)"
 NAME="play-store-mcp-macos-$ARCH"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+STAGED_BIN=""
+STAGED_SUM=""
+cleanup() {
+  rm -rf -- "$WORK"
+  rm -f -- ${STAGED_BIN:+"$STAGED_BIN"} ${STAGED_SUM:+"$STAGED_SUM"}
+}
+trap cleanup EXIT
 
-cd "$ROOT"
+cd -- "$ROOT"
 # --locked: build exactly what uv.lock pins. --inexact: keep dev extras.
 uv sync --locked --inexact --extra build --quiet
 
@@ -49,11 +61,20 @@ uv sync --locked --inexact --extra build --quiet
 BUILT="$WORK/dist/$NAME"
 .venv/bin/python packaging/macos/smoke.py "$BUILT"
 
+SUM="$(shasum -a 256 -- "$BUILT" | cut -d' ' -f1)"
 BIN="$OUT/$NAME"
-mv -f "$BUILT" "$BIN"
-SUM="$(shasum -a 256 "$BIN" | cut -d' ' -f1)"
-printf '%s  %s\n' "$SUM" "$NAME" > "$BIN.sha256"
+STAGED_BIN="$(mktemp "$OUT/.$NAME.XXXXXX")"
+STAGED_SUM="$(mktemp "$OUT/.$NAME.sha256.XXXXXX")"
+cat -- "$BUILT" > "$STAGED_BIN"
+chmod 0755 "$STAGED_BIN"
+printf '%s  %s\n' "$SUM" "$NAME" > "$STAGED_SUM"
+chmod 0644 "$STAGED_SUM"
+rm -f -- "$BIN.sha256"
+mv -f -- "$STAGED_BIN" "$BIN"
+STAGED_BIN=""
+mv -f -- "$STAGED_SUM" "$BIN.sha256"
+STAGED_SUM=""
 
 echo "Built $BIN"
-echo "  size:   $(du -h "$BIN" | cut -f1)"
+echo "  size:   $(du -h -- "$BIN" | cut -f1)"
 echo "  sha256: $SUM (written to $BIN.sha256)"
