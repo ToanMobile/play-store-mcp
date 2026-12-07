@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import http.client
+import json
 import os
 import random
 import re
@@ -30,6 +31,7 @@ from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 from play_store_mcp.credentials import load_service_account_credentials
 from play_store_mcp.errors import PlayStoreClientError
+from play_store_mcp.failure_log import redact_url_tokens
 from play_store_mcp.models import (
     AccessResult,
     Apk,
@@ -129,6 +131,9 @@ DEFAULT_REGIONS_VERSION = "2022/02"
 # requests (POST: create, upload, acknowledge, consume, refund, revoke, defer,
 # commit, ...) are only retried on 429 (throttled, so never applied).
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# A POST that only calculates.
+_READING_POSTS = frozenset({"androidpublisher.monetization.convertRegionPrices"})
 
 # Failures that never produced an HTTP response, typically a pooled keep-alive
 # connection that Google closed while idle (BrokenPipeError, ConnectionResetError,
@@ -335,6 +340,27 @@ def _validate_track_name(track: str) -> None:
 _LANGUAGE_TAG_PATTERN = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 MAX_RELEASE_NOTES_LENGTH = 500
 _STANDARD_TRACKS = frozenset({"production", "beta", "alpha", "internal", "qa"})
+_SUBSCRIPTION_FIELDS = frozenset(
+    {
+        "gracePeriod",
+        "subscriptionPeriod",
+        "subscriptionTaxesAndComplianceSettings",
+        "trialPeriod",
+    }
+)
+_IN_APP_PRODUCT_FIELDS = frozenset(
+    {
+        "defaultLanguage",
+        "defaultPrice",
+        "listings",
+        "managedProductTaxesAndComplianceSettings",
+        "packageName",
+        "prices",
+        "purchaseType",
+        "sku",
+        "status",
+    }
+)
 _FORM_FACTOR_PREFIXES = {"DEFAULT": "", "WEAR": "wear:", "AUTOMOTIVE": "automotive:"}
 
 
@@ -359,29 +385,104 @@ _LISTINGS_CHANGED = (
 
 
 class _UnknownOutcomeError(PlayStoreClientError):
-    """Google gave no clear answer to a commit."""
+    """Google gave no clear answer to a write, so it may have taken effect."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(
+            f"Google did not confirm the change ({_failure_reason(error)}). {_UNKNOWN_OUTCOME}"
+        )
+
+
+class MalformedAnswerError(http.client.HTTPException):
+    """A successful answer that is not JSON, for example from a proxy on the way."""
+
+
+# Failures before the request left this machine. A refused token refresh is one:
+# it happens before the request, or after Google refused it with a 401.
+_NEVER_SENT: tuple[type[Exception], ...] = (
+    google.auth.exceptions.GoogleAuthError,
+    httplib2.ServerNotFoundError,
+    ConnectionRefusedError,
+)
+
+
+def _failure_reason(error: Exception) -> str:
+    """Google's reason, or what went wrong on the way to it."""
+    if isinstance(error, HttpError):
+        return str(error.reason)
+    if isinstance(error, google.auth.exceptions.GoogleAuthError):
+        return f"{type(error).__name__}: {error}"
+    return f"no answer, {type(error).__name__}"
 
 
 def _outcome_unknown(error: BaseException) -> bool:
     """Whether a write that failed like this may still have taken effect."""
     if isinstance(error, HttpError):
         return int(error.resp.status) >= 500
-    return isinstance(error, _NETWORK_ERRORS)
+    return isinstance(error, _NETWORK_ERRORS) and not isinstance(error, _NEVER_SENT)
+
+
+def _takes_effect_at_once(request: Any) -> bool:
+    """Whether ``request`` changes something by itself, not at the commit of an edit."""
+    method_id = getattr(request, "methodId", None)
+    return (
+        isinstance(method_id, str)
+        and request.method not in _SAFE_HTTP_METHODS
+        and not method_id.startswith("androidpublisher.edits.")
+        and method_id not in _READING_POSTS
+    )
+
+
+def _check_path(request: Any) -> None:
+    """Refuse an id that would make ``request`` address another resource.
+
+    The library escapes ids, but not an empty one or dots: deleting the image ""
+    would go to the address that stands for all images.
+    """
+    uri = getattr(request, "uri", None)
+    if not isinstance(uri, str):
+        return
+    segments = urlsplit(uri).path.split("/")[1:]
+    # What follows a colon is the method (orders/<id>:refund); a colon in an id is escaped.
+    if any(segment.partition(":")[0] in ("", ".", "..") for segment in segments):
+        raise PlayStoreClientError("An id is empty, '.' or '..', so the request was not sent")
+
+
+def _path_id(value: str, name: str) -> str:
+    """``value`` if it can be one segment of a resource name.
+
+    Resource names are sent without escaping: with "a@example.com#" as the user, a
+    request to remove one grant would remove the user.
+    """
+    if not re.fullmatch(r"[^/?#%\\\s\x00-\x1f\x7f]+", value) or value in (".", ".."):
+        raise PlayStoreClientError(f"{name} is empty or has characters that are not allowed")
+    return value
+
+
+def _user_name(developer_id: str, email: str) -> str:
+    return f"developers/{_path_id(developer_id, 'developer_id')}/users/{_path_id(email, 'email')}"
+
+
+def _grant_name(developer_id: str, email: str, package_name: str) -> str:
+    _validate_package_name(package_name)
+    return f"{_user_name(developer_id, email)}/grants/{package_name}"
+
+
+def _external_transaction_name(package_name: str, transaction_id: str) -> str:
+    _validate_package_name(package_name)
+    transaction_id = _path_id(transaction_id, "external_transaction_id")
+    return f"applications/{package_name}/externalTransactions/{transaction_id}"
 
 
 @contextlib.contextmanager
-def _write_errors(what: str, *, sent_once: bool = False) -> Iterator[None]:
-    """Turn failures of a write into PlayStoreClientError.
-
-    ``sent_once`` marks a write that takes effect by itself rather than at the
-    commit of an edit, so that an unclear answer leaves its outcome unknown.
-    """
+def _write_errors(what: str) -> Iterator[None]:
+    """Turn failures of a write into PlayStoreClientError."""
     try:
         yield
+    except _UnknownOutcomeError:
+        raise
     except (HttpError, *_NETWORK_ERRORS) as e:
-        reason = e.reason if isinstance(e, HttpError) else f"no answer ({type(e).__name__})"
-        unknown = f" {_UNKNOWN_OUTCOME}" if sent_once and _outcome_unknown(e) else ""
-        raise PlayStoreClientError(f"Failed to {what}: {reason}.{unknown}") from e
+        raise PlayStoreClientError(f"Failed to {what}: {_failure_reason(e)}") from e
 
 
 def _timeout_from_env(env_var: str, default: float) -> float:
@@ -519,33 +620,48 @@ class _SentOnce:
 
 
 class _Http(httplib2.Http):
-    """httplib2, but a request that must not run twice is sent once.
+    """httplib2, but it does not repeat a request that changes something.
 
     httplib2 repeats any request, a refund too, when the server closes the
-    connection without an answer. For non-idempotent methods that is turned off,
-    and they get a fresh connection, because one that was idle may be dead.
+    connection without an answer. For writes that is turned off, and they get a
+    fresh connection, because one that was idle may be dead. ``_execute`` decides
+    about repeating PUT and DELETE, so that it knows about the first attempt.
     """
 
     def _conn_request(
         self, conn: Any, request_uri: str, method: str, body: Any, headers: Any
     ) -> Any:
-        if method.upper() not in _IDEMPOTENT_HTTP_METHODS:
+        if method.upper() not in _SAFE_HTTP_METHODS:
             conn.close()
             conn = _SentOnce(conn)
         return super()._conn_request(conn, request_uri, method, body, headers)
 
 
 def _new_http(timeout: float) -> httplib2.Http:
-    return _Http(timeout=timeout)
+    transport = _Http(timeout=timeout)
+    # In an upload of several chunks 308 means "send the next one", not a redirect.
+    transport.redirect_codes = transport.redirect_codes - {308}
+    return transport
 
 
 def _execute_once(request: Any, *, upload_http: Any = None) -> Any:
-    """Send ``request`` once, over ``upload_http`` if given, else its own transport."""
-    if upload_http is not None:
-        with _reconnect_after_failure(upload_http):
-            return request.execute(http=upload_http)
-    with _reconnect_after_failure(getattr(request, "http", None)):
-        return request.execute()
+    """Send ``request`` once, over ``upload_http`` if given, else its own transport.
+
+    googleapiclient does not check the body: it returns one that is not JSON as
+    text, and as bytes if the method has no result, as a refund. From a write or an
+    ordinary read that is an error here, unless it is empty. Downloads are GETs
+    that return bytes.
+    """
+    transport = getattr(request, "http", None) if upload_http is None else upload_http
+    with _reconnect_after_failure(transport):
+        answer = request.execute() if upload_http is None else request.execute(http=upload_http)
+        if isinstance(answer, bytes) and request.method not in _SAFE_HTTP_METHODS:
+            answer = answer.decode(errors="replace")
+            with contextlib.suppress(ValueError):
+                answer = json.loads(answer)
+        if isinstance(answer, str) and answer.strip():
+            raise MalformedAnswerError("malformed answer, not JSON")
+    return {} if isinstance(answer, str) else answer
 
 
 def _pages_in_budget(max_pages: int) -> Iterator[int]:
@@ -594,6 +710,7 @@ def _run_with_backoff(
         except (HttpError, *_TRANSPORT_ERRORS) as e:
             if isinstance(e, HttpError):
                 _add_reason_codes(e)
+                e.uri = redact_url_tokens(str(e.uri))  # logs and results show the URL
             if not _is_retryable_error(
                 e,
                 retry_server_errors=retry_server_errors,
@@ -906,20 +1023,38 @@ class PlayStoreClient:
         long-timeout transport (under its own lock), so the client waits for
         Play's real answer instead of timing out and reporting a network fault
         for what was a server-side status.
+
+        A write that takes effect at once raises ``_UnknownOutcomeError`` if any
+        attempt ended without a clear answer. That includes a DELETE that is
+        refused with "not found" because the attempt before it worked.
         """
+        _check_path(request)
         method = (getattr(request, "method", "") or "").upper()
         if retry_ambiguous is None:
             retry_ambiguous = method in _IDEMPOTENT_HTTP_METHODS
         upload_http = self._get_upload_http() if upload else None
         lock = self._upload_http_lock if upload_http is not None else self._http_lock
 
-        def _locked_execute() -> Any:
-            # Hold the lock only around the actual transport call, not the
-            # backoff sleep between attempts, so retries don't serialize waits.
-            with lock:
-                return _execute_once(request, upload_http=upload_http)
+        unclear = False
 
-        return _run_with_backoff(_locked_execute, retry_server_errors=retry_ambiguous)
+        def _locked_execute() -> Any:
+            nonlocal unclear
+            try:
+                # Hold the lock only around the actual transport call, not the
+                # backoff sleep between attempts, so retries don't serialize waits.
+                with lock:
+                    answer = _execute_once(request, upload_http=upload_http)
+            except (HttpError, *_NETWORK_ERRORS) as e:
+                unclear = unclear or _outcome_unknown(e)
+                raise
+            return answer
+
+        try:
+            return _run_with_backoff(_locked_execute, retry_server_errors=retry_ambiguous)
+        except (HttpError, *_NETWORK_ERRORS) as e:
+            if unclear and _takes_effect_at_once(request):
+                raise _UnknownOutcomeError(e) from e
+            raise
 
     def _create_edit(self, package_name: str) -> str:
         """Create a new edit for the package.
@@ -965,10 +1100,7 @@ class PlayStoreClient:
         except (HttpError, *_NETWORK_ERRORS) as e:
             if not _outcome_unknown(e):
                 raise
-            reason = e.reason if isinstance(e, HttpError) else type(e).__name__
-            raise _UnknownOutcomeError(
-                f"Google did not confirm the commit ({reason}). {_UNKNOWN_OUTCOME}"
-            ) from e
+            raise _UnknownOutcomeError(e) from e
         self._logger.debug("Committed edit", package_name=package_name, edit_id=edit_id)
 
     def _change_in_edit(
@@ -1050,7 +1182,8 @@ class PlayStoreClient:
         """
         reason = error.reason if isinstance(error, HttpError) else str(error)
         self._logger.exception(context, error=str(error))
-        if edit_id is not None and package_name is not None:
+        unconfirmed = isinstance(error, _UnknownOutcomeError)
+        if edit_id is not None and package_name is not None and not unconfirmed:
             self._delete_edit(package_name, edit_id)
         if package_name is not None:
             extra_fields = {"package_name": package_name, **extra_fields}
@@ -2462,6 +2595,7 @@ class PlayStoreClient:
         results: list[DeploymentResult] = []
         successful = 0
         failed = 0
+        unconfirmed: str | None = None
 
         for track in tracks:
             rollout = 100.0
@@ -2479,12 +2613,19 @@ class PlayStoreClient:
             results.append(result)
             if result.success:
                 successful += 1
-            else:
-                failed += 1
+                continue
+            failed += 1
+            if _UNKNOWN_OUTCOME in (result.error or ""):
+                unconfirmed = track
+                break
 
         all_success = failed == 0
         message = f"Deployed to {successful}/{len(tracks)} tracks successfully"
-        if failed > 0:
+        if unconfirmed is not None:
+            skipped = tracks[len(results) :]
+            message += f". Google did not confirm {unconfirmed}. {_UNKNOWN_OUTCOME}"
+            message += f" Not tried: {', '.join(skipped)}" if skipped else ""
+        elif failed > 0:
             message += f" ({failed} failed)"
 
         return BatchDeploymentResult(
@@ -4705,7 +4846,7 @@ class PlayStoreClient:
         result = self._execute(
             service.edits().listings().list(packageName=package_name, editId=edit_id)
         )
-        return [
+        listings = [
             Listing(
                 language=listing_data.get("language", ""),
                 title=listing_data.get("title"),
@@ -4715,6 +4856,8 @@ class PlayStoreClient:
             )
             for listing_data in result.get("listings", [])
         ]
+        # A fixed order: a confirmation compares this list with an earlier one.
+        return sorted(listings, key=lambda listing: listing.language)
 
     def list_all_listings(self, package_name: str) -> list[Listing]:
         """List all store listings for all languages.
@@ -5573,7 +5716,7 @@ class PlayStoreClient:
             external_transaction_id=external_transaction_id,
         )
         service = self._get_service()
-        name = f"applications/{package_name}/externalTransactions/{external_transaction_id}"
+        name = _external_transaction_name(package_name, external_transaction_id)
 
         try:
             data = self._execute(service.externaltransactions().getexternaltransaction(name=name))
@@ -5605,6 +5748,7 @@ class PlayStoreClient:
             external_transaction_id=external_transaction_id,
         )
         service = self._get_service()
+        _validate_package_name(package_name)
         parent = f"applications/{package_name}"
 
         try:
@@ -5644,7 +5788,7 @@ class PlayStoreClient:
             external_transaction_id=external_transaction_id,
         )
         service = self._get_service()
-        name = f"applications/{package_name}/externalTransactions/{external_transaction_id}"
+        name = _external_transaction_name(package_name, external_transaction_id)
 
         try:
             data = self._execute(
@@ -5826,7 +5970,7 @@ class PlayStoreClient:
         """
         self._logger.info("Listing users", developer_id=developer_id)
         service = self._get_service()
-        parent = f"developers/{developer_id}"
+        parent = f"developers/{_path_id(developer_id, 'developer_id')}"
 
         try:
             users: list[User] = []
@@ -5863,7 +6007,7 @@ class PlayStoreClient:
         """
         self._logger.info("Creating user", developer_id=developer_id)
         service = self._get_service()
-        parent = f"developers/{developer_id}"
+        parent = f"developers/{_path_id(developer_id, 'developer_id')}"
 
         try:
             data = self._execute(service.users().create(parent=parent, body=user))
@@ -5894,7 +6038,7 @@ class PlayStoreClient:
         """
         self._logger.info("Updating user", developer_id=developer_id, email=email)
         service = self._get_service()
-        name = f"developers/{developer_id}/users/{email}"
+        name = _user_name(developer_id, email)
 
         try:
             data = self._execute(
@@ -5918,9 +6062,8 @@ class PlayStoreClient:
         """
         self._logger.info("Deleting user", developer_id=developer_id, email=email)
         service = self._get_service()
-        name = f"developers/{developer_id}/users/{email}"
-
         try:
+            name = _user_name(developer_id, email)
             self._execute(service.users().delete(name=name))
 
             return AccessResult(
@@ -5944,7 +6087,7 @@ class PlayStoreClient:
         """
         self._logger.info("Creating grant", developer_id=developer_id, email=email)
         service = self._get_service()
-        parent = f"developers/{developer_id}/users/{email}"
+        parent = _user_name(developer_id, email)
 
         try:
             data = self._execute(service.grants().create(parent=parent, body=grant))
@@ -5982,7 +6125,7 @@ class PlayStoreClient:
             package_name=package_name,
         )
         service = self._get_service()
-        name = f"developers/{developer_id}/users/{email}/grants/{package_name}"
+        name = _grant_name(developer_id, email, package_name)
 
         try:
             data = self._execute(
@@ -6012,9 +6155,8 @@ class PlayStoreClient:
             package_name=package_name,
         )
         service = self._get_service()
-        name = f"developers/{developer_id}/users/{email}/grants/{package_name}"
-
         try:
+            name = _grant_name(developer_id, email, package_name)
             self._execute(service.grants().delete(name=name))
 
             return AccessResult(
@@ -6887,19 +7029,19 @@ class PlayStoreClient:
             raise PlayStoreClientError(
                 f"form_factor must be one of: {', '.join(_FORM_FACTOR_PREFIXES)}"
             )
-        prefix, _, name = track.rpartition(":")
+        prefix, colon, name = track.rpartition(":")
         expected = _FORM_FACTOR_PREFIXES[form_factor]
-        if (f"{prefix}:" if prefix else "") != expected:
+        if prefix + colon != expected:
             raise PlayStoreClientError(
                 f"With form_factor {form_factor} the track name must start with "
                 f"{expected!r} (e.g. {expected}my-testers)"
                 if expected
                 else "A track name with a prefix such as wear: needs the matching form_factor"
             )
-        if not name.strip() or name in _STANDARD_TRACKS:
+        if not name or name != name.strip() or name.lower() in _STANDARD_TRACKS:
             raise PlayStoreClientError(
                 f"{track!r} is not a name for a new track: production, beta, alpha, internal and "
-                "qa already exist"
+                "qa already exist, and a name cannot start or end with a space"
             )
         self._logger.info("Creating track", package_name=package_name, track=track)
         with _write_errors("create the track"):
@@ -6930,6 +7072,8 @@ class PlayStoreClient:
             raise PlayStoreClientError("version_code must be positive")
         if not release_notes:
             raise PlayStoreClientError("release_notes must have at least one language")
+        if len({language.lower() for language in release_notes}) != len(release_notes):
+            raise PlayStoreClientError("release_notes has the same language twice")
         for language, text in release_notes.items():
             _validate_language(language, "release_notes language")
             if len(text) > MAX_RELEASE_NOTES_LENGTH:
@@ -6956,7 +7100,8 @@ class PlayStoreClient:
                 )
             release = matching[0]
             notes = {n["language"]: n.get("text", "") for n in release.get("releaseNotes", [])}
-            notes |= release_notes
+            existing = {language.lower(): language for language in notes}
+            notes |= {existing.get(tag.lower(), tag): text for tag, text in release_notes.items()}
             release["releaseNotes"] = [
                 {"language": language, "text": text} for language, text in notes.items()
             ]
@@ -7059,15 +7204,25 @@ class PlayStoreClient:
             raise PlayStoreClientError("products must all have different SKUs")
         if any(product.get("packageName", package_name) != package_name for product in products):
             raise PlayStoreClientError("A product's packageName differs from package_name")
-        if any(product.get("purchaseType") == "subscription" for product in products):
+        if any(
+            product.get("purchaseType") == "subscription" or _SUBSCRIPTION_FIELDS & product.keys()
+            for product in products
+        ):
             raise PlayStoreClientError(
                 "This method is not for subscriptions; use batch_update_subscriptions"
+            )
+        unknown = sorted({str(key) for p in products for key in p.keys() - _IN_APP_PRODUCT_FIELDS})
+        if unknown:
+            raise PlayStoreClientError(
+                f"Not fields of an InAppProduct: {', '.join(unknown)[:200]}. The results of "
+                "list_in_app_products are shortened and would lose prices and translations; "
+                'start from play_api_get(method="inappproducts.get")'
             )
         self._logger.info(
             "Batch updating in-app products", package_name=package_name, count=len(products)
         )
         service = self._get_service()
-        with _write_errors("update in-app products", sent_once=True):
+        with _write_errors("update in-app products"):
             response = self._execute(
                 service.inappproducts().batchUpdate(
                     packageName=package_name,
@@ -7100,7 +7255,7 @@ class PlayStoreClient:
         _require_text(subscription_id=subscription_id, purchase_token=token)
         self._logger.info("Acknowledging subscription purchase", package_name=package_name)
         service = self._get_service()
-        with _write_errors("acknowledge the purchase", sent_once=True):
+        with _write_errors("acknowledge the purchase"):
             self._execute(
                 service.purchases()
                 .subscriptions()
@@ -7116,7 +7271,7 @@ class PlayStoreClient:
         """Send the developer's answer to a pending refund review."""
         self._logger.info("Answering refund review", package_name=package_name)
         service = self._get_service()
-        with _write_errors("answer the refund review", sent_once=True):
+        with _write_errors("answer the refund review"):
             self._execute(
                 service.orders().reviewrefund(
                     packageName=package_name, orderId=order_id, body=review

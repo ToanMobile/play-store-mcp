@@ -20,14 +20,19 @@ import webbrowser
 from pathlib import Path
 from typing import Any, cast
 
+import requests
 from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
+from oauthlib.oauth2 import OAuth2Error
+from requests.adapters import HTTPAdapter
 
 from play_store_mcp.errors import PlayStoreClientError
 
 ADMOB_SCOPES = ["https://www.googleapis.com/auth/admob.readonly"]
-TOKEN_FILE_ENV = "PLAY_STORE_MCP_ADMOB_TOKEN_FILE"  # noqa: S105 # nosec B105 — a variable's name
+SIGN_IN_FILE_ENV = "PLAY_STORE_MCP_ADMOB_TOKEN_FILE"
 LOGIN_COMMAND = "play-store-mcp admob-login CLIENT_FILE"
 LOGIN_TIMEOUT_S = 300
+REQUEST_TIMEOUT_S = 30
 # The client file names these itself; another address would receive the secrets.
 _GOOGLE_ENDPOINTS = {
     "auth_uri": {
@@ -41,12 +46,22 @@ _TOKEN_FIELDS = ("refresh_token", "client_id", "client_secret")
 
 def token_path() -> Path:
     """The configured token file, else the one in $XDG_CONFIG_HOME (or ~/.config)."""
-    configured = os.environ.get(TOKEN_FILE_ENV, "").strip()
+    configured = os.environ.get(SIGN_IN_FILE_ENV, "").strip()
     if configured:
         return Path(configured).expanduser()
-    config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(config_home) if config_home else Path.home() / ".config"
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", "").strip())
+    # The XDG specification: ignore a relative path. It could lie in a repository.
+    base = config_home if config_home.is_absolute() else Path.home() / ".config"
     return base / "play-store-mcp" / "admob-token.json"
+
+
+def file_version() -> tuple[int, int] | None:
+    """Changes whenever the token file is written; None if there is none to see."""
+    try:
+        status = token_path().stat()
+    except OSError:
+        return None
+    return status.st_ino, status.st_mtime_ns
 
 
 def _read_object(path: Path, what: str) -> dict[str, Any]:
@@ -62,17 +77,21 @@ def _read_object(path: Path, what: str) -> dict[str, Any]:
 
 def is_configured() -> bool:
     """Whether AdMob was set up: a token file exists, or one is named explicitly."""
-    return bool(os.environ.get(TOKEN_FILE_ENV, "").strip()) or token_path().exists()
+    return bool(os.environ.get(SIGN_IN_FILE_ENV, "").strip()) or file_version() is not None
 
 
 def load_credentials() -> Credentials:
     """The stored sign-in. Its access token is fetched with the first request."""
     path = token_path()
-    if not path.exists():
+    try:
+        path.stat()
+    except FileNotFoundError:
         raise PlayStoreClientError(
             f"AdMob is not set up: run '{LOGIN_COMMAND}' once on this machine. It needs an OAuth "
             "client of type 'Desktop app'; a service account does not work."
-        )
+        ) from None
+    except OSError:
+        pass  # reading it gives the same failure, which names the file
     info = _read_object(path, "AdMob token file")
     if not all(isinstance(info.get(name), str) and info[name] for name in _TOKEN_FIELDS):
         raise PlayStoreClientError(
@@ -101,7 +120,7 @@ def _client_config(path: Path) -> dict[str, Any]:
         if not isinstance(client.get(name), str) or not client[name]:
             raise PlayStoreClientError(f"{path} has no {name}")
     for name, allowed in _GOOGLE_ENDPOINTS.items():
-        if client.get(name) not in allowed:
+        if not isinstance(client.get(name), str) or client[name] not in allowed:
             raise PlayStoreClientError(f"{path} does not name Google's address as {name}")
     return {"installed": client}
 
@@ -122,14 +141,17 @@ def _save(credentials: Credentials) -> Path:
     return path
 
 
+class _TimeoutAdapter(HTTPAdapter):
+    """Limits the token request, which the library sends without a timeout."""
+
+    def send(self, *args: Any, **kwargs: Any) -> requests.Response:
+        return super().send(*args, **{**kwargs, "timeout": REQUEST_TIMEOUT_S})
+
+
 def login(client_file: Path, *, open_browser: bool = True) -> Path:
     """Run the sign-in and store its refresh token; returns the token file."""
-    # Imported here: only this command needs them, and they are slow to load.
-    import requests  # noqa: PLC0415
-    from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError  # noqa: PLC0415
-    from oauthlib.oauth2 import OAuth2Error  # noqa: PLC0415
-
     flow = InstalledAppFlow.from_client_config(_client_config(client_file), scopes=ADMOB_SCOPES)
+    flow.oauth2session.mount("https://", _TimeoutAdapter())
     try:
         credentials = flow.run_local_server(
             host="127.0.0.1",

@@ -7,8 +7,8 @@ import hashlib
 import json
 import stat
 import threading
-import urllib.request
-from importlib import resources
+from http.client import HTTPConnection
+from importlib import import_module, resources
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -19,9 +19,22 @@ from fastmcp import Client
 from google.auth.exceptions import RefreshError
 from googleapiclient.discovery import build
 
-from play_store_mcp import admob_auth, admob_client, server
-from play_store_mcp.admob_client import REPORTS, RESOURCES, AdmobClient
+from play_store_mcp import server
 from play_store_mcp.errors import PlayStoreClientError
+
+
+class _Module:
+    """Imports on first use, so a missing module fails each test, not the collection."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attribute: str) -> Any:
+        return getattr(import_module(self._name), attribute)
+
+
+admob_auth: Any = _Module("play_store_mcp.admob_auth")
+admob_client: Any = _Module("play_store_mcp.admob_client")
 
 ACCOUNT = "pub-1234567890123456"
 CLIENT = {
@@ -58,7 +71,8 @@ class FakeHttp:
         if isinstance(answer, Exception):
             raise answer
         status, content = answer if isinstance(answer, tuple) else (200, answer)
-        return httplib2.Response({"status": status}), json.dumps(content).encode()
+        raw = content if isinstance(content, bytes) else json.dumps(content).encode()
+        return httplib2.Response({"status": status}), raw
 
     def close(self) -> None:
         pass
@@ -70,13 +84,12 @@ def admob(monkeypatch):
 
     def install(**answers: Any) -> FakeHttp:
         http = FakeHttp(**answers)
-        monkeypatch.setattr(admob_client.admob_auth, "load_credentials", lambda: None)
+        monkeypatch.setattr("play_store_mcp.admob_auth.load_credentials", lambda: None)
         monkeypatch.setattr(
-            admob_client,
-            "build",
+            "play_store_mcp.admob_client.build",
             lambda name, version, **_: build(name, version, http=http, cache_discovery=False),
         )
-        monkeypatch.setitem(server._shared_state, "admob_client", AdmobClient())
+        monkeypatch.setitem(server._shared_state, "admob_client", admob_client.AdmobClient())
         return http
 
     return install
@@ -110,9 +123,10 @@ ROW = {
 # --- names and methods against the API's own description ------------------------
 
 
-@pytest.mark.parametrize("kind", REPORTS)
+@pytest.mark.parametrize("kind", ["network", "mediation", "campaign"])
 def test_report_names_equal_the_discovery_document(kind):
-    spec = REPORTS[kind]
+    assert set(admob_client.REPORTS) == {"network", "mediation", "campaign"}
+    spec = admob_client.REPORTS[kind]
     schema = _discovery(spec.version)["schemas"][f"{kind.capitalize()}ReportSpec"]["properties"]
     for field, names in (("dimensions", spec.dimensions), ("metrics", spec.metrics)):
         documented = [n for n in schema[field]["items"]["enum"] if not n.endswith("_UNSPECIFIED")]
@@ -122,14 +136,14 @@ def test_report_names_equal_the_discovery_document(kind):
 
 
 def test_all_methods_used_accept_the_read_only_scope():
-    for resource in RESOURCES.values():
+    for resource in admob_client.RESOURCES.values():
         node = _discovery(resource.version)["resources"]["accounts"]
         for name in resource.path:
             node = node["resources"][name]
         method = node["methods"]["list"]
         assert method["httpMethod"] == "GET"
         assert set(admob_auth.ADMOB_SCOPES) <= set(method["scopes"])
-    for spec in REPORTS.values():
+    for spec in admob_client.REPORTS.values():
         node = _discovery(spec.version)["resources"]["accounts"]["resources"][spec.method]
         assert set(admob_auth.ADMOB_SCOPES) <= set(node["methods"]["generate"]["scopes"])
 
@@ -358,16 +372,51 @@ def test_no_network_is_an_error_result(admob):
     assert "no answer (ServerNotFoundError)" in server.admob_list_accounts()["error"]
 
 
-def test_after_a_new_sign_in_the_server_goes_on(admob):
-    expired = RefreshError("invalid_grant", {"secret": "x"})
-    http = admob(accounts=expired)
-    client = server._shared_state["admob_client"]
+def test_an_expired_sign_in_says_what_to_do(admob):
+    admob(accounts=RefreshError("invalid_grant", {"secret": "x"}))
     message = server.admob_list_accounts()["error"]
     assert "admob-login" in message
     assert "7 days" in message
-    assert client._services == {}  # the next call reads the token file again
-    http.answers["accounts"] = {"account": []}
-    assert server.admob_list_accounts() == {"accounts": [], "truncated": False}
+
+
+def test_an_outage_of_the_sign_in_service_does_not_ask_for_a_new_sign_in(admob):
+    admob(accounts=RefreshError("internal_failure", retryable=True))
+    message = server.admob_list_accounts()["error"]
+    assert "Try again later" in message
+    assert "admob-login" not in message
+
+
+@pytest.mark.parametrize("tail", [b"", b', {"error"', b', {"row": {"dimensionValues": {'])
+def test_a_body_that_breaks_off_is_an_error(admob, tail):
+    body = json.dumps(_stream(ROW)[:-1]).encode().rstrip(b"]") + tail
+    admob(networkReport=(200, body))
+    result = server.admob_report()
+    assert set(result) == {"error"}
+    assert "MalformedAnswerError" in result["error"]
+
+
+def test_a_new_sign_in_reaches_a_running_server(monkeypatch):
+    """Also if the old one still works, and for both API versions."""
+    used: list[tuple[str, str]] = []
+
+    def fake_build(name: str, version: str, *, credentials: Any, **_: Any) -> Any:
+        used.append((version, credentials.refresh_token))
+        http = FakeHttp(apps={}, adSources={})
+        return build(name, version, http=http, cache_discovery=False)
+
+    monkeypatch.setattr("play_store_mcp.admob_client.build", fake_build)
+    server._shared_state["admob_client"] = None
+    path = admob_auth.token_path()
+    path.parent.mkdir(parents=True)
+    for token in ("first", "second"):
+        new = path.with_suffix(".new")
+        new.write_text(json.dumps(TOKEN | {"refresh_token": token}))
+        new.replace(path)
+        for kind in ("apps", "ad_sources", "apps"):
+            assert "error" not in server.admob_list_resources(kind, ACCOUNT)
+    assert used == [("v1", "first"), ("v1beta", "first"), ("v1", "second"), ("v1beta", "second")]
+    path.unlink()
+    assert "not set up" in server.admob_list_resources("apps", ACCOUNT)["error"]
 
 
 def test_not_signed_in():
@@ -414,6 +463,27 @@ def test_damaged_token_file_is_reported_without_its_content(content):
     assert "-value" not in str(caught.value)
 
 
+def test_a_token_file_that_cannot_be_reached_is_reported(tmp_path, monkeypatch):
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    monkeypatch.setenv(admob_auth.SIGN_IN_FILE_ENV, str(closed / "token.json"))
+    closed.chmod(0)
+    try:
+        server._shared_state["admob_client"] = None
+        message = server.admob_list_accounts()["error"]
+    finally:
+        closed.chmod(0o700)
+    assert "Cannot read the AdMob token file" in message
+    assert "PermissionError" in message
+
+
+def test_a_relative_config_home_is_ignored(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", ".config")
+    expected = tmp_path / ".config" / "play-store-mcp" / "admob-token.json"
+    assert admob_auth.token_path() == expected
+
+
 # --- sign-in -----------------------------------------------------------------------------
 
 
@@ -434,15 +504,24 @@ class Google:
         )
         self.asked: dict[str, list[str]] = {}
         self.exchanged: dict[str, list[str]] = {}
+        self.timeout: float | None = None
 
     def open(self, url: str, **_kwargs: Any) -> bool:
         self.asked = parse_qs(urlsplit(url).query)
         answer = {"state": self.asked["state"][0]} | self.redirect
-        target = f"{self.asked['redirect_uri'][0]}?{urlencode(answer)}"
-        threading.Thread(target=lambda: urllib.request.urlopen(target).read()).start()  # noqa: S310
+        address = urlsplit(self.asked["redirect_uri"][0])
+
+        def follow_redirect() -> None:
+            connection = HTTPConnection(address.hostname or "", address.port)
+            connection.request("GET", f"/?{urlencode(answer)}")
+            connection.getresponse().read()
+            connection.close()
+
+        threading.Thread(target=follow_redirect).start()
         return True
 
-    def send(self, request: requests.PreparedRequest, **_kwargs: Any) -> requests.Response:
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        self.timeout = kwargs["timeout"]
         assert request.url == CLIENT["token_uri"]
         body = request.body
         self.exchanged = parse_qs(body.decode() if isinstance(body, bytes) else body)
@@ -487,6 +566,7 @@ def test_sign_in_stores_a_private_refresh_token(google, client_file, capsys):
     challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
     assert google.asked["code_challenge"] == [challenge]
     assert google.exchanged["code"] == ["code-value"]
+    assert google.timeout == 30
 
     path = admob_auth.token_path()
     assert json.loads(path.read_text()) == {
@@ -529,7 +609,8 @@ def test_a_failed_sign_in_keeps_the_old_one(google, client_file, capsys, change,
     assert "-value" not in errors
 
 
-def test_a_failed_write_keeps_the_old_sign_in(google, client_file, capsys, monkeypatch):  # noqa: ARG001
+@pytest.mark.usefixtures("google")
+def test_a_failed_write_keeps_the_old_sign_in(client_file, capsys, monkeypatch):
     path = admob_auth.token_path()
     path.parent.mkdir(parents=True)
     path.write_text("old")
@@ -545,7 +626,7 @@ def test_a_failed_write_keeps_the_old_sign_in(google, client_file, capsys, monke
 
 
 def test_nobody_signs_in(google, client_file, capsys, monkeypatch):
-    monkeypatch.setattr(admob_auth, "LOGIN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("play_store_mcp.admob_auth.LOGIN_TIMEOUT_S", 0.05)
     monkeypatch.setattr(google, "open", lambda *_a, **_k: True)
     assert _login(client_file) == 1
     assert "No sign-in within" in capsys.readouterr().err
@@ -561,6 +642,8 @@ def test_nobody_signs_in(google, client_file, capsys, monkeypatch):
         (json.dumps({"installed": CLIENT | {"client_secret": ""}}), "no client_secret"),
         (json.dumps({"installed": CLIENT | {"token_uri": "https://evil.example"}}), "token_uri"),
         (json.dumps({"installed": CLIENT | {"auth_uri": "https://evil.example"}}), "auth_uri"),
+        (json.dumps({"installed": CLIENT | {"auth_uri": [CLIENT["auth_uri"]]}}), "auth_uri"),
+        (json.dumps({"installed": CLIENT | {"token_uri": {}}}), "token_uri"),
     ],
 )
 def test_a_wrong_client_file_is_refused_first(google, tmp_path, capsys, content, message):
@@ -599,7 +682,7 @@ def test_doctor_checks_admob_without_a_service_account(
 ):
     monkeypatch.delenv("GOOGLE_PLAY_STORE_CREDENTIALS", raising=False)
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
-    monkeypatch.setenv(admob_auth.TOKEN_FILE_ENV, "/configured")
+    monkeypatch.setenv(admob_auth.SIGN_IN_FILE_ENV, "/configured")
     admob(accounts={"account": accounts})
     check = _doctor(capsys)
     assert check["status"] == status

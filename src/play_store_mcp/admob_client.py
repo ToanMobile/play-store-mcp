@@ -229,10 +229,16 @@ class AdmobClient:
 
     def __init__(self) -> None:
         self._services: dict[str, Any] = {}
+        self._signed_in: tuple[int, int] | None = None
         self._lock = threading.Lock()  # httplib2 is not thread-safe
 
     def _service(self, version: str) -> Any:
         with self._lock:
+            # A new sign-in, perhaps with another account, replaces the token file.
+            current = admob_auth.file_version()
+            if current != self._signed_in:
+                self._services.clear()
+                self._signed_in = current
             if version not in self._services:
                 self._services[version] = build(
                     "admob",
@@ -253,8 +259,10 @@ class AdmobClient:
         except HttpError as e:
             raise PlayStoreClientError(f"Failed to {what}: {_http_error_detail(e)}") from e
         except google.auth.exceptions.RefreshError as e:
-            with self._lock:
-                self._services.clear()  # read the token file again after a new sign-in
+            if e.retryable:
+                raise PlayStoreClientError(
+                    f"Failed to {what}: Google's sign-in service has a problem. Try again later."
+                ) from e
             raise PlayStoreClientError(
                 f"Google no longer accepts the AdMob sign-in. Run '{admob_auth.LOGIN_COMMAND}' "
                 "again. While the OAuth app's publishing status is 'Testing', a sign-in lasts "

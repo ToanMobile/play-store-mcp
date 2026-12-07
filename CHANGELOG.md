@@ -46,11 +46,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `acknowledge_subscription_purchase`, `review_refund`.
 - `delete_listing`, `delete_all_listings` and `review_refund` need a second call with
   the `confirm_token` of the first, which only previews.
-- If Google does not answer one of these writes, or the commit of any write tool,
-  the error says that the change may have been applied.
 - Not added on purpose: app signing key enrollment and rotation (cannot be
   undone), methods Google marks as deprecated, and the methods for third-party
   app stores.
+
+### Fixed (fork) — results of writes
+- Every Play write tool now says that the change may have been applied when Google
+  gives no clear answer. Refunds, revocations, user changes and others were
+  reported as failed. This also covers a deletion whose repeat finds nothing, and
+  an answer that is not from Google. `batch_deploy` stops at such a track.
+- Uploads over 100 MB always failed, because the request for the next part was taken
+  for a redirect.
+- `delete_grant` could remove the whole user if the e-mail address ended in `#` or `?`.
+  Such ids are refused, and so are empty ids in any request.
+- Purchase tokens no longer appear in error messages and in the server's log.
 
 ### Fixed (fork) — writes could be sent twice
 - When Google closed a connection without answering, the HTTP library sent the

@@ -5038,8 +5038,10 @@ def batch_update_in_app_products(
 ) -> dict[str, Any]:
     """Update up to 100 managed in-app products in one request (legacy catalog).
 
-    Each product replaces the stored one, so start from list_in_app_products.
-    For subscriptions use batch_update_subscriptions.
+    Each product replaces the stored one: whatever it lacks, such as a regional
+    price or a translation, is lost. So start from the complete products of
+    play_api_get(method="inappproducts.list"), not from list_in_app_products, which
+    shortens them. For subscriptions use batch_update_subscriptions.
 
     Args:
         package_name: App package name

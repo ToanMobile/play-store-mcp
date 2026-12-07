@@ -74,6 +74,11 @@ _INPUT_ECHO_RE = re.compile(r"input_value=.*?(?=, input_type=\w+\])", re.DOTALL)
 _URL_TOKEN_RE = re.compile(r"(/tokens/|[?&](?:access_|page)?token=)[^/:?&\s\"'<>]+", re.IGNORECASE)
 
 
+def redact_url_tokens(text: str) -> str:
+    """``text`` without the purchase, access and page tokens in its URLs."""
+    return _URL_TOKEN_RE.sub(rf"\1{_REDACTED}", text)
+
+
 def enabled() -> bool:
     """Return True if PLAY_STORE_MCP_FAILURE_LOG is set to a truthy value (default off)."""
     return os.environ.get(ENABLE_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
@@ -110,7 +115,7 @@ def _sanitize(value: Any, depth: int = 0) -> Any:
         return items
     if value is None or isinstance(value, bool | int | float):
         return value
-    return _URL_TOKEN_RE.sub(rf"\1{_REDACTED}", _truncate(str(value), MAX_STRING))
+    return redact_url_tokens(_truncate(str(value), MAX_STRING))
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -167,7 +172,7 @@ def _scrub_error(text: str, arguments: dict[str, Any]) -> str:
         elif secret.strip():
             # A short value is removed as a word, not from inside other words.
             text = re.sub(rf"(?<!\w){re.escape(secret)}(?!\w)", _REDACTED, text)
-    return _truncate(_URL_TOKEN_RE.sub(rf"\1{_REDACTED}", text), MAX_ERROR)
+    return _truncate(redact_url_tokens(text), MAX_ERROR)
 
 
 def _failed(content: Any) -> str | None:

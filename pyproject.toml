@@ -49,7 +49,7 @@ dependencies = [
     "pyjwt[crypto]>=2.12.0",
     # AdMob accepts only a user's OAuth consent; this runs the sign-in
     # (`play-store-mcp admob-login`).
-    "google-auth-oauthlib>=1.2.0",
+    "google-auth-oauthlib>=1.3.0",
 ]
 
 [project.optional-dependencies]

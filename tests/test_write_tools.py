@@ -9,6 +9,8 @@ import socket
 import subprocess
 import sys
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib import resources
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 from urllib.parse import unquote, urlsplit
@@ -16,6 +18,8 @@ from urllib.parse import unquote, urlsplit
 import httplib2
 import pytest
 from fastmcp import Client
+from google.auth.exceptions import RefreshError
+from googleapiclient.http import HttpRequest, MediaInMemoryUpload
 
 import play_store_mcp.client as client_module
 from play_store_mcp import server
@@ -49,10 +53,13 @@ class Api:
         path = unquote(urlsplit(uri).path)
         self.sent.append((method, path, json.loads(body) if body else None))
         answer = self.answers[method, path]
+        if isinstance(answer, list):  # one answer per attempt
+            answer = answer.pop(0)
         if isinstance(answer, Exception):
             raise answer
         status, payload = answer if isinstance(answer, tuple) else (200, answer)
-        return httplib2.Response({"status": status}), json.dumps(payload).encode()
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        return httplib2.Response({"status": status}), raw
 
     def close(self) -> None:
         pass
@@ -172,6 +179,13 @@ async def test_update_app_details_sends_given_fields_only(api: Api) -> None:
     assert api.commits == 1
 
 
+async def test_update_app_details_default_language(api: Api) -> None:
+    api.answers["PATCH", f"{EDIT}/details"] = {}
+    await _call("update_app_details", default_language="vi", contact_website="")
+    sent = api.body("PATCH", f"{EDIT}/details")
+    assert sent == {"defaultLanguage": "vi", "contactWebsite": ""}
+
+
 @pytest.mark.parametrize(
     ("track", "form_factor"),
     [("qa-team", "DEFAULT"), ("wear:team", "WEAR"), ("automotive:team", "AUTOMOTIVE")],
@@ -217,6 +231,16 @@ async def test_release_notes_keep_everything_else(api: Api) -> None:
     assert sent["releases"] == [{**new, "releaseNotes": notes}, old]
     assert result["release_notes"] == {n["language"]: n["text"] for n in notes}
     assert api.commits == 1
+
+
+async def test_release_notes_replace_a_language_written_in_another_case(api: Api) -> None:
+    release = {"versionCodes": ["1"], "releaseNotes": [{"language": "en-US", "text": "old"}]}
+    api.answers["GET", f"{EDIT}/tracks/beta"] = {"track": "beta", "releases": [release]}
+    api.answers["PUT", f"{EDIT}/tracks/beta"] = {}
+    result = await _call(
+        "update_release_notes", track="beta", version_code=1, release_notes={"en-us": "new"}
+    )
+    assert result["release_notes"] == {"en-US": "new"}
 
 
 async def test_release_notes_of_an_unknown_version_change_nothing(api: Api) -> None:
@@ -271,7 +295,12 @@ async def test_batch_update_in_app_products(api: Api) -> None:
     path = f"{ROOT}/inappproducts:batchUpdate"
     products = [{"sku": "a", "status": "active"}, {"sku": "b", "purchaseType": "managedUser"}]
     api.answers["POST", path] = {"inappproducts": products}
-    result = await _call("batch_update_in_app_products", products=products, allow_missing=True)
+    result = await _call(
+        "batch_update_in_app_products",
+        products=products,
+        allow_missing=True,
+        auto_convert_missing_prices=True,
+    )
     assert api.body("POST", path) == {
         "requests": [
             {
@@ -279,7 +308,7 @@ async def test_batch_update_in_app_products(api: Api) -> None:
                 "sku": product["sku"],
                 "inappproduct": {**product, "packageName": PKG},
                 "allowMissing": True,
-                "autoConvertMissingPrices": False,
+                "autoConvertMissingPrices": True,
             }
             for product in products
         ]
@@ -287,13 +316,28 @@ async def test_batch_update_in_app_products(api: Api) -> None:
     assert result["skus"] == ["a", "b"]
 
 
+def test_in_app_product_fields_equal_the_discovery_document() -> None:
+    documents = resources.files("googleapiclient") / "discovery_cache" / "documents"
+    discovery = json.loads((documents / "androidpublisher.v3.json").read_text(encoding="utf-8"))
+    schema = discovery["schemas"]["InAppProduct"]["properties"]
+    managed, subscription = (
+        client_module._IN_APP_PRODUCT_FIELDS,
+        client_module._SUBSCRIPTION_FIELDS,
+    )
+    assert managed | subscription == set(schema)
+    assert not managed & subscription
+
+
 async def test_acknowledge_subscription_purchase(api: Api) -> None:
     path = f"{ROOT}/purchases/subscriptions/pro/tokens/tok-secret:acknowledge"
     api.answers["POST", path] = {}
     result = await _call(
-        "acknowledge_subscription_purchase", subscription_id="pro", purchase_token="tok-secret"
+        "acknowledge_subscription_purchase",
+        subscription_id="pro",
+        purchase_token="tok-secret",
+        developer_payload="note",
     )
-    assert api.count("POST", path) == 1
+    assert api.body("POST", path) == {"developerPayload": "note"}
     assert result["success"] is True
     assert "tok-secret" not in json.dumps(result)
 
@@ -372,6 +416,57 @@ async def test_token_is_bound_to_tool_and_arguments(dangerous: Api) -> None:
 
 
 @pytest.mark.parametrize(
+    "change",
+    [
+        {"order_id": "GPA.2"},
+        {"pending_refund_token": "other"},
+        {"sample_content_provided": False},
+        {"consumption_percentage": 45.3},
+        {"usage_events": [{"x": 1}]},
+        {"package_name": "com.other.app"},
+    ],
+)
+async def test_refund_token_is_bound_to_every_argument(
+    dangerous: Api, change: dict[str, Any]
+) -> None:
+    token = (await _call("review_refund", **REFUND))["confirm_token"]
+    result = await _call("review_refund", **{**REFUND, **change}, confirm_token=token)
+    assert "confirm_token" in result["error"]
+    assert not any(path.endswith(":reviewrefund") for _, path, _ in dangerous.sent)
+
+
+@pytest.mark.parametrize(("tool", "arguments", "write"), DANGEROUS[:2])
+async def test_delete_token_is_bound_to_the_app(
+    dangerous: Api, tool: str, arguments: dict[str, Any], write: tuple[str, str]
+) -> None:
+    other = {
+        (method, path.replace(PKG, "com.other.app")): answer
+        for (method, path), answer in dangerous.answers.items()
+    }
+    dangerous.answers |= other
+    token = (await _call(tool, **arguments))["confirm_token"]
+    result = await _call(tool, **arguments, package_name="com.other.app", confirm_token=token)
+    assert "confirm_token" in result["error"]
+    assert dangerous.count(write[0], write[1].replace(PKG, "com.other.app")) == 0
+
+
+def test_token_signature_covers_time_nonce_and_operation() -> None:
+    confirmations = importlib.import_module("play_store_mcp.confirmation").Confirmations()
+    token = confirmations.issue("a", {"x": 1})
+    expires, nonce, signature = token.split(".")
+    for changed in (f"{int(expires) + 1}.{nonce}.{signature}", f"{expires}.0{nonce}.{signature}"):
+        assert not confirmations.redeem(changed, "a", {"x": 1})
+    assert not confirmations.redeem(token, "b", {"x": 1})
+    assert confirmations.redeem(token, "a", {"x": 1})
+
+
+async def test_order_of_the_listings_does_not_matter(dangerous: Api) -> None:
+    token = (await _call("delete_all_listings"))["confirm_token"]
+    dangerous.answers["GET", f"{EDIT}/listings"] = {"listings": LISTINGS[::-1]}
+    assert (await _call("delete_all_listings", confirm_token=token))["success"] is True
+
+
+@pytest.mark.parametrize(
     ("tool", "arguments"), [("delete_listing", {"language": "vi"}), ("delete_all_listings", {})]
 )
 async def test_changed_listing_needs_a_new_confirmation(
@@ -435,6 +530,16 @@ async def test_review_refund_body(dangerous: Api) -> None:
         "sampleContentProvided": True,
         "consumptionPercentageMilliunits": 45200,
     }
+
+
+async def test_review_refund_sends_usage_events(dangerous: Api) -> None:
+    events = [{"eventTime": "2026-12-01T00:00:00Z"}]
+    arguments = {**REFUND, "sample_content_provided": False, "usage_events": events}
+    token = (await _call("review_refund", **arguments))["confirm_token"]
+    await _call("review_refund", **arguments, confirm_token=token)
+    body = dangerous.body("POST", REFUND_PATH)
+    assert body["consumptionUsageEvents"] == events
+    assert body["sampleContentProvided"] is False
 
 
 # --- AC-4, AC-7: failures -----------------------------------------------------
@@ -547,6 +652,233 @@ async def test_direct_posts_are_sent_once(dangerous: Api, failure: Any) -> None:
     assert [dangerous.count("POST", p) for p in (acknowledge, batch, REFUND_PATH)] == [1, 1, 1]
 
 
+USERS = "/androidpublisher/v3/developers/1/users"
+TRANSACTION = f"{ROOT}/externalTransactions/t1"
+# Older tools of each kind: they return a result, or raise.
+DIRECT_WRITES: list[tuple[str, dict[str, Any], tuple[str, str]]] = [
+    ("refund_order", {"order_id": "GPA.1"}, ("POST", f"{ROOT}/orders/GPA.1:refund")),
+    ("reply_to_review", {"review_id": "r", "reply_text": "x"}, ("POST", f"{ROOT}/reviews/r:reply")),
+    (
+        "refund_external_transaction",
+        {"external_transaction_id": "t1", "refund": {}},
+        ("POST", f"{TRANSACTION}:refund"),
+    ),
+    (
+        "patch_in_app_product",
+        {"sku": "a", "product": {}},
+        ("PATCH", f"{ROOT}/inappproducts/a"),
+    ),
+    ("delete_in_app_product", {"sku": "a"}, ("DELETE", f"{ROOT}/inappproducts/a")),
+]
+
+
+def _client_of_tools() -> client_module.PlayStoreClient:
+    client: client_module.PlayStoreClient = server.get_client_from_context()
+    return client
+
+
+def _outcome(tool: str, arguments: dict[str, Any]) -> str:
+    """The message of a failed client call, whether it is returned or raised."""
+    try:
+        result = getattr(_client_of_tools(), tool)(PKG, **arguments)
+    except client_module.PlayStoreClientError as e:
+        return str(e)
+    assert result.success is False
+    return f"{result.message} {result.error}"
+
+
+@pytest.mark.parametrize(("tool", "arguments", "write"), DIRECT_WRITES)
+@pytest.mark.parametrize(
+    "failure",
+    [_error(500), TimeoutError("t"), ConnectionResetError("r"), (200, b"<html>proxy</html>")],
+)
+def test_older_direct_writes_report_an_unknown_outcome(
+    api: Api, tool: str, arguments: dict[str, Any], write: tuple[str, str], failure: Any
+) -> None:
+    api.answers[write] = failure
+    assert "may have been applied" in _outcome(tool, arguments)
+    if write[0] != "DELETE":
+        assert api.count(*write) == 1
+
+
+@pytest.mark.parametrize(("tool", "arguments", "write"), DIRECT_WRITES)
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (_error(403), "refused 403"),
+        (RefreshError("invalid_grant: account not found"), "invalid_grant"),
+        (httplib2.ServerNotFoundError("no DNS"), "no DNS"),
+        (ConnectionRefusedError("closed port"), "closed port"),
+    ],
+)
+def test_a_write_that_was_refused_or_never_sent_is_a_plain_failure(
+    api: Api,
+    tool: str,
+    arguments: dict[str, Any],
+    write: tuple[str, str],
+    failure: Any,
+    reason: str,
+) -> None:
+    api.answers[write] = failure
+    try:
+        message = _outcome(tool, arguments)
+    except (OSError, httplib2.HttpLib2Error, RefreshError) as e:
+        message = str(e)
+    assert reason in message
+    assert "may have been applied" not in message
+
+
+@pytest.mark.parametrize("first", [_error(500), ConnectionResetError("r")])
+def test_a_delete_that_worked_at_first_is_not_called_a_failure(api: Api, first: Any) -> None:
+    path = f"{ROOT}/inappproducts/a"
+    api.answers["DELETE", path] = [first, _error(404)]
+    assert "may have been applied" in _outcome("delete_in_app_product", {"sku": "a"})
+    api.answers["DELETE", path] = [_error(404)]
+    assert "may have been applied" not in _outcome("delete_in_app_product", {"sku": "a"})
+    api.answers["DELETE", path] = [first, {}]
+    assert _client_of_tools().delete_in_app_product(PKG, "a").success is True
+
+
+def test_calculating_prices_is_not_a_write(api: Api) -> None:
+    api.answers["POST", f"{ROOT}/pricing:convertRegionPrices"] = _error(500)
+    with pytest.raises(client_module.PlayStoreClientError) as caught:
+        _client_of_tools().convert_region_prices(PKG, "USD", 1)
+    assert "may have been applied" not in str(caught.value)
+
+
+async def test_a_commit_answered_by_a_proxy_is_unknown(api: Api) -> None:
+    api.answers["POST", f"{EDIT}/tracks"] = {}
+    api.answers["POST", f"{EDIT}:commit"] = (200, b"<html>sign in</html>")
+    assert "may have been applied" in (await _call("create_track", track="team"))["error"]
+
+
+def test_batch_deploy_stops_at_an_unconfirmed_track(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unknown = client_module._UnknownOutcomeError(TimeoutError("t"))
+    results = {
+        "internal": client_module.DeploymentResult(
+            success=True, package_name=PKG, track="internal", message="ok"
+        ),
+        "alpha": client_module.DeploymentResult(
+            success=False, package_name=PKG, track="alpha", message="x", error=str(unknown)
+        ),
+    }
+    client = _client_of_tools()
+    monkeypatch.setattr(client, "deploy_app", lambda track, **_: results[track])
+    batch = client.batch_deploy(PKG, "a.aab", ["internal", "alpha", "beta"])
+    assert batch.success is False
+    assert len(batch.results) == 2
+    assert "1/3" in batch.message
+    assert "did not confirm alpha" in batch.message
+    assert "may have been applied" in batch.message
+    assert "Not tried: beta" in batch.message
+    assert api.sent == []
+
+
+# --- ids that would address something else ------------------------------------
+
+BAD_IDS = ["", " ", "..", "a@example.com#", "a@example.com?x=", "a/b", "a%2Fb", "a\n", "a\\b"]
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_names_cannot_be_cut_to_another_resource(api: Api, bad: str) -> None:
+    client = _client_of_tools()
+    assert client.delete_grant("1", bad, PKG).success is False
+    assert client.delete_grant(bad, "a@example.com", PKG).success is False
+    assert client.delete_grant("1", "a@example.com", bad).success is False
+    assert client.delete_user("1", bad).success is False
+    for call in (
+        lambda: client.update_user("1", bad, {}, "x"),
+        lambda: client.create_user(bad, {}),
+        lambda: client.list_users(bad),
+        lambda: client.create_grant("1", bad, {}),
+        lambda: client.update_grant("1", bad, PKG, {}, "x"),
+        lambda: client.refund_external_transaction(PKG, bad, {}),
+        lambda: client.get_external_transaction(PKG, bad),
+        lambda: client.create_external_transaction(bad, "t", {}),
+    ):
+        with pytest.raises(client_module.PlayStoreClientError):
+            call()
+    assert api.sent == []
+
+
+def test_ordinary_user_names_still_work(api: Api) -> None:
+    api.answers["DELETE", f"{USERS}/a.b+c@example.com/grants/{PKG}"] = {}
+    assert _client_of_tools().delete_grant("1", "a.b+c@example.com", PKG).success is True
+
+
+@pytest.mark.parametrize("bad", ["", ".", ".."])
+def test_an_empty_id_is_not_sent(api: Api, bad: str) -> None:
+    client = _client_of_tools()
+    assert client.delete_image(PKG, "vi", "icon", bad).success is False
+    assert client.delete_in_app_product(PKG, bad).success is False
+    assert client.delete_base_plan(PKG, "pro", bad).success is False
+    assert client.refund_order(PKG, bad).success is False
+    assert {(m, p) for m, p, _ in api.sent} <= {("POST", f"{ROOT}/edits"), ("DELETE", EDIT)}
+
+
+def test_purchase_tokens_are_not_logged(api: Api, capsys: pytest.CaptureFixture[str]) -> None:
+    path = f"{ROOT}/purchases/subscriptionsv2/tokens/tok-secret:cancel"
+    api.answers["POST", path] = _error(400)
+    client = _client_of_tools()
+    logged = MagicMock()
+    client._logger = logged
+    result = client.cancel_subscription_purchase(PKG, "tok-secret")
+    assert "refused 400" in result.message
+    assert "tok-secret" not in (result.error or "")
+    assert "tok-secret" not in str(logged.exception.call_args)
+    assert "tok-secret" not in "".join(capsys.readouterr())
+
+
+# --- transport ------------------------------------------------------------------
+
+
+class UploadServer(BaseHTTPRequestHandler):
+    """Google's resumable upload: 308 without a Location asks for the next chunk."""
+
+    received: list[int]
+
+    def do_POST(self) -> None:
+        self._answer(200, Location=f"http://127.0.0.1:{self.server.server_port}/session")
+
+    def do_PUT(self) -> None:
+        self.received.append(len(self.rfile.read(int(self.headers["Content-Length"]))))
+        last, total = self.headers["Content-Range"].split("-")[1].split("/")
+        done = int(last) + 1 == int(total)
+        self._answer(200 if done else 308, Range=f"bytes=0-{last}")
+
+    def _answer(self, status: int, **headers: str) -> None:
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+
+def test_upload_of_several_chunks() -> None:
+    chunk = 256 * 1024
+    UploadServer.received = []
+    with HTTPServer(("127.0.0.1", 0), UploadServer) as running:
+        threading.Thread(target=running.serve_forever, daemon=True).start()
+        media = MediaInMemoryUpload(b"x" * (2 * chunk + 5), chunksize=chunk, resumable=True)
+        request = HttpRequest(
+            client_module._new_http(5),
+            lambda _response, content: json.loads(content),
+            f"http://127.0.0.1:{running.server_port}/upload",
+            method="POST",
+            headers={},
+            resumable=media,
+        )
+        assert request.execute() == {}
+        running.shutdown()
+    assert UploadServer.received == [chunk, chunk, 5]
+
+
 class DroppingServer:
     """Reads each request, then closes the connection without answering.
 
@@ -600,7 +932,7 @@ def dropping(request: pytest.FixtureRequest) -> Iterator[DroppingServer]:
     running.socket.close()
 
 
-@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize("method", ["POST", "PATCH", "PUT", "DELETE"])
 def test_transport_sends_a_write_once(dropping: DroppingServer, method: str) -> None:
     http = client_module._new_http(5)
     with pytest.raises(OSError):
@@ -680,6 +1012,10 @@ async def test_update_listing_stops_when_the_listing_cannot_be_read(api: Api, fa
         ("create_track", {"track": "production"}, "production"),
         ("create_track", {"track": "wear:production", "form_factor": "WEAR"}, "production"),
         ("create_track", {"track": "a/b"}, "track"),
+        ("create_track", {"track": "Production"}, "Production"),
+        ("create_track", {"track": " team"}, "space"),
+        ("create_track", {"track": ":team"}, "form_factor"),
+        ("create_track", {"track": "wear:", "form_factor": "WEAR"}, "not a name"),
         ("create_track", {"track": "qa", "form_factor": "TV"}, "form_factor"),
         ("create_track", {"track": "qa", "form_factor": "WEAR"}, "wear:"),
         ("create_track", {"track": "wear:qa"}, "form_factor"),
@@ -692,6 +1028,11 @@ async def test_update_listing_stops_when_the_listing_cannot_be_read(api: Api, fa
             "update_release_notes",
             {"track": "beta", "version_code": 1, "release_notes": {"vi": "x" * 501}},
             "500",
+        ),
+        (
+            "update_release_notes",
+            {"track": "beta", "version_code": 1, "release_notes": {"en-US": "x", "en-us": "y"}},
+            "twice",
         ),
         (
             "set_expansion_file_reference",
@@ -750,6 +1091,16 @@ async def test_update_listing_stops_when_the_listing_cannot_be_read(api: Api, fa
             "batch_update_in_app_products",
             {"products": [{"sku": "a", "purchaseType": "subscription"}]},
             "subscription",
+        ),
+        (
+            "batch_update_in_app_products",
+            {"products": [{"sku": "a", "subscriptionPeriod": "P1M"}]},
+            "subscription",
+        ),
+        (
+            "batch_update_in_app_products",
+            {"products": [{"sku": "a", "default_price": {}, "title": "x"}]},
+            "default_price, title",
         ),
         (
             "batch_update_in_app_products",
