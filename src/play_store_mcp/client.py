@@ -15,6 +15,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
+from urllib.parse import urlsplit
 
 import google.auth.exceptions
 import google_auth_httplib2
@@ -357,6 +358,10 @@ _LISTINGS_CHANGED = (
 )
 
 
+class _UnknownOutcomeError(PlayStoreClientError):
+    """Google gave no clear answer to a commit."""
+
+
 def _outcome_unknown(error: BaseException) -> bool:
     """Whether a write that failed like this may still have taken effect."""
     if isinstance(error, HttpError):
@@ -413,8 +418,11 @@ def _is_timeout_error(error: BaseException) -> bool:
 
     httplib2 surfaces these as ``socket.timeout`` (an alias of ``TimeoutError``)
     or as ``ssl.SSLError("The read operation timed out")``, neither of which
-    carries an HTTP status.
+    carries an HTTP status. A commit without a clear answer is not one: its
+    change may be live, so it must keep its own message.
     """
+    if isinstance(error, _UnknownOutcomeError):
+        return False
     return isinstance(error, TimeoutError) or "timed out" in str(error).lower()
 
 
@@ -940,7 +948,8 @@ class PlayStoreClient:
         """Commit an edit.
 
         ``PLAY_STORE_MCP_CHANGES_IN_REVIEW`` decides what happens to changes
-        already in review (see ``changes_in_review_behavior``).
+        already in review (see ``changes_in_review_behavior``). Without a clear
+        answer from Google the error says that the change may have been applied.
 
         Args:
             package_name: App package name.
@@ -951,7 +960,15 @@ class PlayStoreClient:
         behavior = changes_in_review_behavior()
         if behavior is not None:
             kwargs["changesInReviewBehavior"] = behavior
-        self._execute(service.edits().commit(**kwargs))
+        try:
+            self._execute(service.edits().commit(**kwargs))
+        except (HttpError, *_NETWORK_ERRORS) as e:
+            if not _outcome_unknown(e):
+                raise
+            reason = e.reason if isinstance(e, HttpError) else type(e).__name__
+            raise _UnknownOutcomeError(
+                f"Google did not confirm the commit ({reason}). {_UNKNOWN_OUTCOME}"
+            ) from e
         self._logger.debug("Committed edit", package_name=package_name, edit_id=edit_id)
 
     def _change_in_edit(
@@ -964,16 +981,12 @@ class PlayStoreClient:
         """
         service = self._get_service()
         edit_id = self._create_edit(package_name)
-        committing = False
         try:
             result = change(service, edit_id)
-            committing = True
             self._commit_edit(package_name, edit_id)
-        except Exception as e:
-            if committing and _outcome_unknown(e):
-                raise PlayStoreClientError(
-                    f"Google did not confirm the commit ({type(e).__name__}). {_UNKNOWN_OUTCOME}"
-                ) from e
+        except _UnknownOutcomeError:
+            raise
+        except Exception:
             self._delete_edit(package_name, edit_id)
             raise
         return result
@@ -6931,12 +6944,17 @@ class PlayStoreClient:
                 service.edits().tracks().get(packageName=package_name, editId=edit_id, track=track)
             )
             releases = current.get("releases", [])
-            release = next(
-                (r for r in releases if str(version_code) in map(str, r.get("versionCodes", []))),
-                None,
-            )
-            if release is None:
+            matching = [
+                r for r in releases if str(version_code) in map(str, r.get("versionCodes", []))
+            ]
+            if not matching:
                 raise PlayStoreClientError(f"Version {version_code} is not in track {track}")
+            if len(matching) > 1:
+                raise PlayStoreClientError(
+                    f"Version {version_code} is in more than one release of track {track}. Use a "
+                    "version code that only the intended release has"
+                )
+            release = matching[0]
             notes = {n["language"]: n.get("text", "") for n in release.get("releaseNotes", [])}
             notes |= release_notes
             release["releaseNotes"] = [
@@ -6992,8 +7010,16 @@ class PlayStoreClient:
     def add_externally_hosted_apk(self, package_name: str, apk: dict[str, Any]) -> dict[str, Any]:
         """Register an APK that the organization hosts itself (managed Google Play)."""
         _validate_package_name(package_name)
-        if not str(apk.get("externallyHostedUrl", "")).startswith("https://"):
+        try:
+            url = urlsplit(str(apk.get("externallyHostedUrl", "")))
+            valid_url = url.scheme == "https" and bool(url.hostname)
+        except ValueError:
+            valid_url = False
+        if not valid_url:
             raise PlayStoreClientError("apk.externallyHostedUrl must be an https URL")
+        version_code = apk.get("versionCode")
+        if not isinstance(version_code, int) or version_code is True or version_code < 1:
+            raise PlayStoreClientError("apk.versionCode must be a positive number")
         if apk.get("packageName", package_name) != package_name:
             raise PlayStoreClientError("apk.packageName differs from package_name")
         self._logger.info("Adding externally hosted APK", package_name=package_name)

@@ -31,8 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `acknowledge_subscription_purchase`, `review_refund`.
 - `delete_listing`, `delete_all_listings` and `review_refund` need a second call with
   the `confirm_token` of the first, which only previews.
-- If Google does not answer one of these writes or its commit, the error says
-  that the change may have been applied.
+- If Google does not answer one of these writes, or the commit of any write tool,
+  the error says that the change may have been applied.
 - Not added on purpose: app signing key enrollment and rotation (cannot be
   undone), methods Google marks as deprecated, and the methods for third-party
   app stores.

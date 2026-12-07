@@ -229,6 +229,20 @@ async def test_release_notes_of_an_unknown_version_change_nothing(api: Api) -> N
     assert api.count("DELETE", EDIT) == 1
 
 
+async def test_version_in_two_releases_is_ambiguous(api: Api) -> None:
+    releases = [
+        {"status": "inProgress", "versionCodes": ["10", "20"]},
+        {"status": "completed", "versionCodes": ["10", "19"]},
+    ]
+    api.answers["GET", f"{EDIT}/tracks/beta"] = {"track": "beta", "releases": releases}
+    result = await _call(
+        "update_release_notes", track="beta", version_code=10, release_notes={"vi": "x"}
+    )
+    assert "more than one release" in result["error"]
+    assert api.commits == 0
+    assert api.count("DELETE", EDIT) == 1
+
+
 async def test_expansion_file_reference(api: Api) -> None:
     path = f"{EDIT}/apks/12/expansionFiles/patch"
     api.answers["PUT", path] = {"referencesVersion": 10}
@@ -488,6 +502,24 @@ async def test_unknown_commit_of_listings_and_notes(dangerous: Api, failure: Any
     assert dangerous.commits == 4
 
 
+@pytest.mark.parametrize("failure", [_error(503), TimeoutError("t"), ConnectionResetError("r")])
+async def test_older_write_tools_report_an_unknown_commit(api: Api, failure: Any) -> None:
+    track = f"{EDIT}/tracks/production"
+    release = {"status": "inProgress", "userFraction": 0.1, "versionCodes": ["1"]}
+    api.answers["GET", track] = {"track": "production", "releases": [release]}
+    api.answers["PUT", track] = api.answers["PUT", f"{EDIT}/testers/alpha"] = {}
+    api.answers["POST", f"{EDIT}:commit"] = failure
+    results = [
+        await _call("update_rollout", track="production", version_code=1, rollout_percentage=50),
+        await _call("halt_release", track="production", version_code=1),
+        await _call("update_testers", track="alpha", google_groups=["a@example.com"]),
+    ]
+    for result in results:
+        assert result["success"] is False
+        assert "may have been applied" in result["error"]
+    assert api.commits == 3
+
+
 async def test_refused_commit_is_a_plain_failure(api: Api) -> None:
     api.answers["PATCH", f"{EDIT}/details"] = {}
     api.answers["POST", f"{EDIT}:commit"] = _error(400)
@@ -530,6 +562,21 @@ class DroppingServer:
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
+    @staticmethod
+    def _read_request(connection: socket.socket) -> str | None:
+        """Read one whole request: closing with unread data would reset the connection."""
+        stream = connection.makefile("rb")
+        first = stream.readline()
+        if not first:
+            return None
+        length = 0
+        while (line := stream.readline()) not in (b"\r\n", b""):
+            name, _, value = line.partition(b":")
+            if name.lower() == b"content-length":
+                length = int(value)
+        stream.read(length)
+        return first.split(b" ", 1)[0].decode()
+
     def _run(self) -> None:
         while True:
             try:
@@ -538,10 +585,10 @@ class DroppingServer:
                 return
             with connection:
                 for answer in (True, False) if self.keep_first else (False,):
-                    data = connection.recv(65536)
-                    if not data:
+                    method = self._read_request(connection)
+                    if method is None:
                         break
-                    self.requests.append(data.split(b" ", 1)[0].decode())
+                    self.requests.append(method)
                     if answer:
                         connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
 
@@ -657,6 +704,24 @@ async def test_update_listing_stops_when_the_listing_cannot_be_read(api: Api, fa
             "expansion_file_type",
         ),
         ("add_externally_hosted_apk", {"apk": {"versionCode": 1}}, "externallyHostedUrl"),
+        (
+            "add_externally_hosted_apk",
+            {"apk": {"versionCode": 1, "externallyHostedUrl": "https://"}},
+            "externallyHostedUrl",
+        ),
+        (
+            "add_externally_hosted_apk",
+            {"apk": {"versionCode": 1, "externallyHostedUrl": "https://[bad"}},
+            "externallyHostedUrl",
+        ),
+        *(
+            (
+                "add_externally_hosted_apk",
+                {"apk": {"externallyHostedUrl": "https://example.com/a", **version}},
+                "versionCode",
+            )
+            for version in ({}, {"versionCode": -1}, {"versionCode": "x"}, {"versionCode": True})
+        ),
         (
             "add_externally_hosted_apk",
             {"apk": {"versionCode": 1, "externallyHostedUrl": "http://example.com/a"}},

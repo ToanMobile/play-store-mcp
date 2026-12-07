@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,6 +15,9 @@ from play_store_mcp.client import (
     PlayStoreClientError,
     retry_with_backoff,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # =========================================================================
 # Helpers
@@ -1347,15 +1350,38 @@ class TestEditFailures:
         client: PlayStoreClient,
         _mock_service: MagicMock,
     ) -> None:
-        """Test _commit_edit failure propagates."""
+        """A refused commit propagates; one without a clear answer says so."""
         # Initialize service first
         client._get_service()
 
-        mock_edits = _mock_service.edits.return_value
-        mock_edits.commit.return_value.execute.side_effect = _make_http_error(500, "server error")
-
+        commit = _mock_service.edits.return_value.commit.return_value
+        commit.execute.side_effect = _make_http_error(400, "bad request")
         with pytest.raises(HttpError):
             client._commit_edit("com.example.app", "edit-123")
+
+        commit.execute.side_effect = _make_http_error(500, "server error")
+        with pytest.raises(PlayStoreClientError, match="may have been applied"):
+            client._commit_edit("com.example.app", "edit-123")
+
+    def test_commit_timeout_is_not_reported_as_an_upload_timeout(
+        self,
+        client: PlayStoreClient,
+        _mock_service: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """An upload whose commit timed out may be live: never say nothing was published."""
+        bundle = tmp_path / "app.aab"
+        bundle.write_bytes(b"aab")
+        edits = _mock_service.edits.return_value
+        edits.insert.return_value.execute.return_value = {"id": "edit-123"}
+        edits.bundles.return_value.upload.return_value.execute.return_value = {"versionCode": 1}
+        error = _make_http_error(504, "x")
+        error.reason = "The request timed out"
+        edits.commit.return_value.execute.side_effect = error
+
+        with pytest.raises(PlayStoreClientError, match="may have been applied") as raised:
+            client.upload_bundle("com.example.app", str(bundle))
+        assert "nothing was published" not in str(raised.value)
 
 
 class TestEditSetupFailureReturnsResult:
