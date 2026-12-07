@@ -15,8 +15,8 @@ the expected data is an error: an empty result never stands for a broken parser.
 
 from __future__ import annotations
 
-import gzip
 import html
+import http.client
 import json
 import os
 import re
@@ -68,6 +68,7 @@ _TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 
 # Replaced by the tests.
 _monotonic = time.monotonic
+_wall_clock = time.time
 _sleep = time.sleep
 
 
@@ -94,6 +95,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _gunzip(data: bytes) -> bytes:
+    """Decompress at most ``MAX_PAGE_BYTES``."""
+    stream = zlib.decompressobj(wbits=31)
+    plain = stream.decompress(data, MAX_PAGE_BYTES + 1)
+    if len(plain) > MAX_PAGE_BYTES:
+        raise TimeoutError("the answer is too long")
+    if not stream.eof:
+        raise EOFError("the compressed answer is cut short")
+    return plain
+
+
 def _fetch(url: str) -> tuple[int, str]:
     """Status and text of one GET, sent exactly once.
 
@@ -117,9 +129,13 @@ def _fetch(url: str) -> tuple[int, str]:
             body += chunk
             if len(body) > MAX_PAGE_BYTES or time.monotonic() > deadline:
                 raise TimeoutError("the answer is too long or too slow")
+        # A connection that drops early looks like the end of the body.
+        expected = response.headers.get("Content-Length")
+        if expected is not None and expected != str(len(body)):
+            raise http.client.IncompleteRead(bytes(body))
         data = bytes(body)
         if response.headers.get("Content-Encoding", "").lower() == "gzip":
-            data = gzip.decompress(data)
+            data = _gunzip(data)
         return response.status, data.decode("utf-8", errors="replace")
 
 
@@ -190,8 +206,9 @@ class Gate:
             ) from e
 
     def _check_robots(self, url: str) -> None:
-        age = _monotonic() - self._robots_read_at
-        if self._robots is None or age > ROBOTS_MAX_AGE_SECONDS:
+        # The wall clock also counts the time a laptop sleeps.
+        age = _wall_clock() - self._robots_read_at
+        if self._robots is None or not 0 <= age <= ROBOTS_MAX_AGE_SECONDS:
             self._robots = None
             try:
                 status, text = self._get(f"{BASE_URL}/robots.txt")
@@ -203,7 +220,7 @@ class Gate:
                     f"robots.txt could not be read (HTTP {status}), so no page was requested. "
                     "Try again later."
                 )
-            self._robots, self._robots_read_at = robots, _monotonic()
+            self._robots, self._robots_read_at = robots, _wall_clock()
         if not self._robots.allow(url):
             raise PublicStoreError(
                 "Google's robots.txt no longer allows this page to be read automatically, so it "
@@ -391,12 +408,19 @@ def _valid_developer_id(value: str) -> bool:
     )
 
 
+def _developer_path(developer_id: str) -> str:
+    """The page of a developer: numeric ids are long, so a short number is a name."""
+    numeric = re.fullmatch(r"[0-9]{12,}", developer_id)
+    return "/store/apps/dev" if numeric else "/store/apps/developer"
+
+
 def _developer_id(link: Any) -> str | None:
-    """The id in a developer link (a number or the developer's name), unchanged."""
+    """The id in a developer link (a number or a name), if it leads back to that page."""
     if not isinstance(link, str):
         return None
-    value = next(iter(parse_qs(urlsplit(link).query).get("id", [])), "")
-    return value if _valid_developer_id(value) else None
+    url = urlsplit(link)
+    value = next(iter(parse_qs(url.query).get("id", [])), "")
+    return value if _valid_developer_id(value) and url.path == _developer_path(value) else None
 
 
 def _histogram(rows: Any) -> dict[str, int] | None:
@@ -450,7 +474,7 @@ def listing(
         "version": _text(_at(details, 140, 0, 0, 0)),
         "released": _date(_at(details, 10, 1, 0)),
         "updated": _date(_at(details, 145, 0, 1, 0)),
-        "related_groups": list(_groups(blocks)),
+        "related_groups": list(_groups(blocks)) or None,
         "untrusted_content_note": UNTRUSTED_STORE_NOTE,
     }
     if include_reviews:
@@ -478,13 +502,11 @@ def developer_apps(developer_id: str, country: str = "us", language: str = "en")
             f"developer's name, at most {_MAX_DEVELOPER_LENGTH} characters."
         )
     locale = _locale(country, language)
-    numeric = developer_id.isascii() and developer_id.isdigit()
-    path = "/store/apps/dev" if numeric else "/store/apps/developer"
     return {
         "developer_id": developer_id,
         "country": locale["gl"],
         "language": language,
-        "groups": _group_page(path, {"id": developer_id, **locale}),
+        "groups": _group_page(_developer_path(developer_id), {"id": developer_id, **locale}),
         "untrusted_content_note": UNTRUSTED_STORE_NOTE,
     }
 

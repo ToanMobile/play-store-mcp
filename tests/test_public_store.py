@@ -135,6 +135,7 @@ class Store:
         self.in_flight = self.most_in_flight = 0
         self.takes = 0.0
         self.now = 1000.0
+        self.suspended = 0.0  # time that only the wall clock counts
         self.times: list[float] = []
 
     def fetch(self, uri: str) -> tuple[int, str]:
@@ -164,6 +165,7 @@ def store(monkeypatch: pytest.MonkeyPatch) -> Store:
     monkeypatch.setenv("PLAY_STORE_MCP_PUBLIC_STORE", "1")
     monkeypatch.setattr(module, "_fetch", fake.fetch)
     monkeypatch.setattr(module, "_monotonic", lambda: fake.now)
+    monkeypatch.setattr(module, "_wall_clock", lambda: fake.now + fake.suspended, raising=False)
     monkeypatch.setattr(module, "_sleep", fake.sleep)
     monkeypatch.setattr(module, "_gate", module.Gate())
     return fake
@@ -279,7 +281,7 @@ async def test_missing_values_are_null_not_zero(store: Store) -> None:
         "contains_ads",
     ):
         assert result[field] is None, field
-    assert result["related_groups"] == []
+    assert result["related_groups"] is None
 
 
 async def test_odd_value_types_are_null(store: Store) -> None:
@@ -355,6 +357,26 @@ async def test_developer_id_of_a_listing_is_accepted_unchanged(store: Store, nam
     assert developer_id == name
     await _call("list_public_developer_apps", developer_id=developer_id)
     assert parse_qs(urlsplit(store.pages[-1]).query)["id"] == [name]
+
+
+@pytest.mark.parametrize(
+    ("link", "expected", "path"),
+    [
+        ("/store/apps/developer?id=1234", "1234", "/store/apps/developer"),
+        ("/store/apps/dev?id=6720847872553662727", "6720847872553662727", "/store/apps/dev"),
+        ("/store/apps/developer?id=6720847872553662727", None, None),
+        ("/store/apps/dev?id=1234", None, None),
+    ],
+)
+async def test_developer_id_leads_back_to_the_linked_page(
+    store: Store, link: str, expected: str | None, path: str | None
+) -> None:
+    store.page = (200, _page(_details(_68=["Dev", [None, None, None, None, [None, None, link]]])))
+    developer_id = (await _call("get_public_listing", package_name=APP))["developer_id"]
+    assert developer_id == expected
+    if developer_id:
+        await _call("list_public_developer_apps", developer_id=developer_id)
+        assert urlsplit(store.pages[-1]).path == path
 
 
 async def test_developer_id_with_hidden_characters_is_left_out(store: Store) -> None:
@@ -446,6 +468,16 @@ async def test_page_is_not_requested_without_permission(
     result = await _call(tool, **TOOLS[tool])
     assert "robots.txt" in result["error"]
     assert store.pages == []
+
+
+@pytest.mark.parametrize("seconds", [24 * 3600 + 1, -3600])
+async def test_robots_is_read_again_after_sleep_or_a_clock_change(
+    store: Store, seconds: float
+) -> None:
+    await _call("get_public_listing", package_name=APP)
+    store.suspended = seconds
+    await _call("get_public_listing", package_name=APP)
+    assert len(store.requests) == 4
 
 
 @pytest.mark.parametrize(
@@ -617,6 +649,34 @@ def test_broken_compression_is_a_network_error(local: LocalServer) -> None:
         local.reply = lambda handler, body=body: _send(handler, 200, body, Content_Encoding="gzip")
         with pytest.raises(module._FETCH_ERRORS):
             _fetch(f"{local.url}/page")
+
+
+def test_cut_uncompressed_answer_is_a_network_error(local: LocalServer) -> None:
+    module = importlib.import_module("play_store_mcp.public_store")
+
+    def cut(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "2000")
+        handler.end_headers()
+        handler.wfile.write(b"User-agent: *\n")
+
+    local.reply = cut
+    with pytest.raises(module._FETCH_ERRORS):
+        _fetch(f"{local.url}/robots.txt")
+
+
+def test_size_limit_counts_decompressed_bytes(
+    local: LocalServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = importlib.import_module("play_store_mcp.public_store")
+    monkeypatch.setattr(module, "MAX_PAGE_BYTES", 5000)
+    sizes = {"/fits": 5000, "/large": 5001}
+    local.reply = lambda handler: _send(
+        handler, 200, gzip.compress(b"x" * sizes[handler.path]), Content_Encoding="gzip"
+    )
+    assert len(_fetch(f"{local.url}/fits")[1]) == 5000
+    with pytest.raises(module._FETCH_ERRORS):
+        _fetch(f"{local.url}/large")
 
 
 @pytest.mark.parametrize("limit", ["MAX_FETCH_SECONDS", "MAX_PAGE_BYTES"])
