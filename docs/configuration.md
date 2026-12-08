@@ -99,6 +99,8 @@ Clients must then send `Authorization: Bearer <token>` on every request.
 | `PLAY_STORE_MCP_ALLOW_UNAUTHENTICATED` | Set to `1` to allow a non-loopback bind without an auth token (only behind an authenticating proxy). CLI: `--allow-unauthenticated` | No | — |
 | `PLAY_STORE_MCP_ALLOW_WRITES` | Set to `1` to enable the tools that change data. CLI: `--allow-writes` | No | off (read-only) |
 | `PLAY_STORE_MCP_READ_ONLY` | Keep writes disabled whatever else is set. CLI: `--read-only` | No | — |
+| `PLAY_STORE_MCP_CHANGES_IN_REVIEW` | What a commit does when the app has changes in review: `cancel` cancels that review and submits everything (Google's default), `error` refuses the commit. An unknown value counts as `error` | No | `cancel` |
+| `PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW` | `1` saves changes that Google will not send for review by itself, which happens after a rejection. You then send them in the Play Console; the result says so. Otherwise such changes fail | No | off |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (guards against path traversal / arbitrary-file overwrite). Downloads are **always** confined; a destination outside this directory is rejected. **Recommended** for network/hosted deployments (`sse`/`streamable-http`) — the server warns if it is unset and falls back to the working directory, which may be read-only on some hosts (e.g. set it to `/tmp/play-store-downloads` on Render). | No (defaults to cwd) | cwd |
 | `CODE_MODE` | Set to `0` to opt out of the code-mode transform and use the classic tool list | No | on |
 

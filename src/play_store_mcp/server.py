@@ -4753,7 +4753,7 @@ def list_generated_apks(
 
     Returns:
         List of downloadable generated APKs with their download IDs and types, and the
-        module, split, variant, recovery action and signing certificate they belong to
+        module, split, variant, recovery action, signing certificate and devices they are for
     """
     client = get_client_from_context()
 

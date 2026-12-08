@@ -373,7 +373,7 @@ The first three also take a release name, the in-app update priority, `draft` an
 | `list_subscriptions` | List subscription products (regional prices summarized; `include_regional_prices=True` for all) |
 | `convert_region_prices` | Convert one price into Play's local price for every region (calculation only) |
 | `get_subscription_status` | Check subscription purchase status |
-| `acknowledge_subscription_purchase` | Acknowledge a subscription purchase |
+| `acknowledge_subscription_purchase` | Acknowledge a subscription purchase, optionally with your account and profile IDs |
 | `list_voided_purchases` | Voided purchases and subscription orders of the last 30 days |
 
 ### In-App Products Tools

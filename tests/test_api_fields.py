@@ -344,6 +344,28 @@ async def test_generated_apks_say_what_they_are(play):
         assert returned["unprotected"] == name.startswith("unprotected")
 
 
+async def test_generated_apks_say_which_devices_they_are_for(play):
+    language = {"languageTargeting": {"value": ["vi"], "alternatives": ["en", "fr"]}}
+    sdk = {"sdkVersionTargeting": {"value": [{"min": 21}]}}
+    described = {"path": "d1.apk", "targeting": language}
+    entry = {
+        "generatedSplitApks": [{"downloadId": "d1", "variantId": 2, "splitId": "config.vi"}],
+        "generatedAssetPackSlices": [{"downloadId": "d2"}],
+        "targetingInfo": {
+            "variant": [
+                {"variantNumber": 2, "targeting": sdk, "apkSet": [{"apkDescription": [described]}]}
+            ],
+            "assetSliceSet": [{"apkDescription": [{"path": "d2.apk", "targeting": sdk}]}],
+        },
+    }
+    play.answers["GET", f"{ROOT}/generatedApks/7"] = {"generatedApks": [entry]}
+    split, asset = (await _call("list_generated_apks", version_code=7))["result"]
+    assert split["targeting"] == {"languageTargeting": ["vi"]}
+    assert split["variant_targeting"] == {"sdkVersionTargeting": [{"min": 21}]}
+    assert asset["targeting"] == {"sdkVersionTargeting": [{"min": 21}]}
+    assert asset["variant_targeting"] is None
+
+
 async def test_offer_lists_count_regions_instead_of_repeating_them(play):
     regions = [{"regionCode": "VN"}, {"regionCode": "US"}]
     phase = {"duration": "P1Y", "regionalConfigs": regions}
@@ -429,6 +451,36 @@ async def test_defer_can_be_checked_first(play):
     assert "nothing was deferred" in checked["message"]
     await _call("defer_subscription_purchase", **arguments)
     assert "validateOnly" not in play.sent[-1][2]["deferralContext"]
+
+
+async def test_a_failed_check_does_not_say_that_the_purchase_may_have_changed(play, monkeypatch):
+    monkeypatch.setattr(client_module.time, "sleep", lambda _: None)
+    play.answers["POST", f"{PURCHASE}:defer"] = _error(503)
+    arguments = {"purchase_token": "tok", "defer_duration": "60s", "etag": "e-1"}
+    checked = await _call("defer_subscription_purchase", **arguments, validate_only=True)
+    assert "may have been applied" not in checked["message"]
+    deferred = await _call("defer_subscription_purchase", **arguments)
+    assert "may have been applied" in deferred["message"]
+
+
+@pytest.mark.parametrize(("others", "order"), [([], "GPA.1"), (["addon"], None)])
+async def test_the_old_order_field_counts_only_for_a_single_item(play, others, order):
+    items = [_item(product) for product in ["pro", *others]]
+    play.answers["GET", PURCHASE] = {"latestOrderId": "GPA.1", "lineItems": items}
+    status = await _call("get_subscription_status", subscription_id="pro", purchase_token="tok")
+    assert status["order_id"] == order
+
+
+def test_a_day_outside_the_period_is_refused_right_after_midnight(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 8, 0, 2, tzinfo=tz)
+
+    monkeypatch.setattr(client_module, "datetime", Clock)
+    with pytest.raises(client_module.PlayStoreClientError, match="too old"):
+        client_module._voided_window("2026-11-07", "")
+    assert client_module._voided_window("2026-11-08", "")[0] is not None
 
 
 async def test_one_item_of_a_purchase_can_be_refunded(play):
@@ -727,7 +779,7 @@ async def test_a_newer_staged_release_and_other_drafts_are_left_alone(releases):
     arguments = {"track": "production", "version_code": 7}
     # Two staged releases cannot run at once.
     refused = await _call("update_rollout", **arguments, rollout_percentage=20)
-    assert "Version 9 is newer and already in a staged rollout" in refused["error"]
+    assert "Version 9 is already in a staged rollout" in refused["error"]
     assert releases.commits == 0
     await _call("update_rollout", **arguments, rollout_percentage=100)
     assert _put(releases) == [draft, newer, {"versionCodes": ["7"], "status": "completed"}]
@@ -833,7 +885,9 @@ async def test_releases_that_share_their_highest_code_are_compared(releases, sta
     [
         (["7", "1007"], ["8"], "inProgress", False),  # the watch APK was dropped
         (["1005", "2004"], ["1006"], "inProgress", False),
-        (["7", "1007"], ["8"], "draft", False),
+        (["7", "1007"], ["8"], "draft", True),  # not clear, so not replaced
+        (["101", "50"], ["100"], "draft", True),
+        (["7", "1007"], ["8", "1008"], "draft", False),
         (["10"], ["9", "10009"], "inProgress", False),  # Google runs it above 10 already
         (["10"], ["9", "10009"], "draft", True),
         (["10"], ["9"], "halted", True),
@@ -848,13 +902,24 @@ async def test_a_high_code_for_other_devices_does_not_make_a_release_newer(
     arguments = {"track": "production", "version_code": int(codes[0]), "rollout_percentage": 100}
     result = await _call("update_rollout", **arguments)
     if refused:
-        assert "Version 10 is already fully released" in result["error"]
+        assert f"Version {max(map(int, full))} is already fully released" in result["error"]
         # Not in two steps either.
         result = await _call("update_rollout", **{**arguments, "rollout_percentage": 50})
-        assert "Version 10 is already fully released" in result["error"]
+        assert "is already fully released" in result["error"]
         assert releases.commits == 0
     else:
         assert _put(releases) == [{"versionCodes": codes, "status": "completed"}]
+
+
+@pytest.mark.parametrize(("percentage", "kept"), [(100, []), (20, [OLD])])
+async def test_the_fix_replaces_the_release_that_was_halted(releases, percentage, kept):
+    fix = {"versionCodes": ["8"], "status": "draft"}
+    releases.answers["GET", PRODUCTION] = {"releases": [fix, {**STAGED, "status": "halted"}, OLD]}
+    arguments = {"track": "production", "version_code": 8, "rollout_percentage": percentage}
+    await _call("update_rollout", **arguments)
+    [published, *others] = _put(releases)
+    assert published["versionCodes"] == ["8"]
+    assert others == kept
 
 
 async def test_the_full_release_never_replaces_a_running_rollout(releases):

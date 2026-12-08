@@ -295,7 +295,7 @@ def _voided_window(start_time: str, end_time: str) -> tuple[str | None, str | No
     start, end = oldest, now
     if start_time.strip():
         start, is_date = _utc_time("start_time", start_time)
-        if start + timedelta(days=1 if is_date else 0, minutes=5) < oldest:
+        if start + (timedelta(days=1) if is_date else timedelta(minutes=5)) < oldest:
             raise PlayStoreClientError("start_time is too old: Google keeps 30 days")
         start = max(start, oldest)
     if end_time.strip():
@@ -542,14 +542,25 @@ def _versions(release: dict[str, Any]) -> set[int]:
 
 
 def _newer_version(release: dict[str, Any], than: dict[str, Any]) -> int | None:
-    """The version code that makes ``release`` newer than another one, or None.
+    """The version code that can make ``release`` newer than another one, or None.
 
-    Compares the lowest codes that the two do not share. The highest can belong to a
-    watch or to one processor type, and be missing from or the same in a newer release.
+    Any code can belong to a watch or to one processor type, so neither the lowest nor
+    the highest tells the age. None means that both are older, shared codes aside.
     """
     own = _versions(release) - _versions(than)
     other = _versions(than) - _versions(release)
-    return min(own) if own and min(own) > min(other, default=0) else None
+    if not own:
+        return None
+    if min(own) > min(other, default=0):
+        return min(own)
+    return max(own) if max(own) > max(other, default=0) else None
+
+
+def _target_values(targeting: dict[str, Any] | None) -> dict[str, Any] | None:
+    """An ApkTargeting or VariantTargeting without the values of the sibling APKs."""
+    if targeting is None:
+        return None
+    return {key: value.get("value", []) for key, value in targeting.items()}
 
 
 def _limit_text(targeting: dict[str, Any]) -> str:
@@ -1221,7 +1232,12 @@ class PlayStoreClient:
         return self._upload_http
 
     def _execute(
-        self, request: Any, *, upload: bool = False, retry_ambiguous: bool | None = None
+        self,
+        request: Any,
+        *,
+        upload: bool = False,
+        retry_ambiguous: bool | None = None,
+        dry_run: bool = False,
     ) -> Any:
         """Execute a googleapiclient request with retry/backoff.
 
@@ -1241,12 +1257,13 @@ class PlayStoreClient:
 
         A write that takes effect at once raises ``_UnknownOutcomeError`` if any
         attempt ended without a clear answer. That includes a DELETE that is
-        refused with "not found" because the attempt before it worked.
+        refused with "not found" because the attempt before it worked. Set
+        ``dry_run`` for a request that only has Google check the change.
         """
         _check_path(request)
         method = (getattr(request, "method", "") or "").upper()
         if retry_ambiguous is None:
-            retry_ambiguous = method in _IDEMPOTENT_HTTP_METHODS
+            retry_ambiguous = dry_run or method in _IDEMPOTENT_HTTP_METHODS
         upload_http = self._get_upload_http() if upload else None
         lock = self._upload_http_lock if upload_http is not None else self._http_lock
 
@@ -1267,7 +1284,7 @@ class PlayStoreClient:
         try:
             return _run_with_backoff(_locked_execute, retry_server_errors=retry_ambiguous)
         except (HttpError, *_NETWORK_ERRORS) as e:
-            if unclear and _takes_effect_at_once(request):
+            if unclear and not dry_run and _takes_effect_at_once(request):
                 raise _UnknownOutcomeError(e) from e
             raise
 
@@ -2003,13 +2020,14 @@ class PlayStoreClient:
                 target.pop("userFraction", None)
 
             # A track has one full and one staged release. The target replaces the
-            # one in its place if that is older, and an older staged release in any case.
+            # one in its place if that is older, and an older staged release, running or
+            # halted, in any case.
             def newer(release: dict[str, Any]) -> int | None:
-                """The version code that makes ``release`` newer than the target, or None."""
+                """The version code that can make ``release`` newer than the target, or None."""
                 # A running rollout is always newer than the full release.
                 if (before, release.get("status")) == ("inProgress", "completed"):
                     return None
-                if (before, release.get("status")) == ("completed", "inProgress"):
+                if before == "completed" and release.get("status") in ("inProgress", "halted"):
                     return min(_versions(release), default=None)
                 return _newer_version(release, target)
 
@@ -2019,17 +2037,17 @@ class PlayStoreClient:
                     continue
                 if version := newer(release):
                     raise PlayStoreClientError(
-                        f"Version {version} is already fully released on {track} and looks newer. "
+                        f"Version {version} is already fully released on {track} and may be newer. "
                         f"To publish version {version_code} all the same, use the Play Console"
                         if status == "completed"
-                        else f"Version {version} is newer and already in a staged rollout on "
-                        f"{track}. Halt or complete it first"
+                        else f"Version {version} is already in a staged rollout on {track} and may "
+                        "be newer. Halt or complete it first"
                     )
 
             def replaced(release: dict[str, Any]) -> bool:
                 if release is target:
                     return False
-                if release.get("status") == "inProgress":
+                if release.get("status") in ("inProgress", "halted"):
                     return newer(release) is None
                 return target["status"] == "completed" and release.get("status") == "completed"
 
@@ -2499,6 +2517,7 @@ class PlayStoreClient:
             # same product, which has no order: prefer the one the user owns.
             owned = [item for item in items if item.get("latestSuccessfulOrderId")]
             item: dict[str, Any] = next(iter(owned or items), {})
+            only_item = len(result.get("lineItems", [])) == 1
             plan = item.get("autoRenewingPlan", {})
             price = plan.get("recurringPrice", {})
 
@@ -2508,8 +2527,9 @@ class PlayStoreClient:
                 purchase_token=token,
                 subscription_state=result.get("subscriptionState"),
                 acknowledgement_state=result.get("acknowledgementState"),
+                # The old field does not say which item it is for.
                 order_id=item.get("latestSuccessfulOrderId")
-                or (result.get("latestOrderId") if item else None),
+                or (result.get("latestOrderId") if item and only_item else None),
                 auto_renewing=plan.get("autoRenewEnabled", False),
                 start_time=_parse_rfc3339(result.get("startTime")),
                 expiry_time=_parse_rfc3339(item.get("expiryTime")),
@@ -2889,7 +2909,8 @@ class PlayStoreClient:
                     packageName=package_name,
                     token=token,
                     body={"deferralContext": context},
-                )
+                ),
+                dry_run=validate_only,
             )
 
             return SubscriptionActionResult(
@@ -7052,6 +7073,15 @@ class PlayStoreClient:
                 ]
                 universal = entry.get("generatedUniversalApk") or {}
                 groups.append(("generatedUniversalApk", "universal", [universal]))
+                info = entry.get("targetingInfo") or {}
+                variants = {v.get("variantNumber", 0): v for v in info.get("variant", [])}
+                sets = [s for v in variants.values() for s in v.get("apkSet", [])]
+                # The path of a description is the download ID with ".apk".
+                described = {
+                    apk.get("path", "").rsplit("/", 1)[-1].removesuffix(".apk"): apk
+                    for apk_set in [*sets, *info.get("assetSliceSet", [])]
+                    for apk in apk_set.get("apkDescription", [])
+                }
                 downloads.extend(
                     GeneratedApksDownload(
                         package_name=package_name,
@@ -7067,6 +7097,12 @@ class PlayStoreClient:
                         recovery_status=apk.get("recoveryStatus"),
                         unprotected=field_name.startswith("unprotected"),
                         certificate_sha256=entry.get("certificateSha256Hash"),
+                        targeting=_target_values(
+                            described.get(apk["downloadId"], {}).get("targeting")
+                        ),
+                        variant_targeting=_target_values(
+                            variants.get(apk.get("variantId"), {}).get("targeting")
+                        ),
                     )
                     for field_name, apk_type, apks in groups
                     for apk in apks

@@ -708,6 +708,12 @@ class GeneratedApksDownload(BaseModel):
     certificate_sha256: str | None = Field(
         None, description="SHA256 hash of the certificate that signed the APK"
     )
+    targeting: dict[str, Any] | None = Field(
+        None, description="Languages, processor types, densities or SDK versions of the APK"
+    )
+    variant_targeting: dict[str, Any] | None = Field(
+        None, description="Devices that get the variant of the APK"
+    )
 
 
 class SystemApkVariant(BaseModel):

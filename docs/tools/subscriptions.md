@@ -11,6 +11,8 @@ List all subscription products for an app.
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `package_name` | string | Yes | App package name |
+| `include_regional_prices` | bool | No | Include every regional price, not only their number (default: false) |
+| `include_listings` | bool | No | Include every translation, not only the languages (default: false) |
 
 Each subscription includes: `product_id`, `base_plans` (each with its `state`),
 `listing_languages`, `tax_and_compliance_settings`. Use `include_listings=True` and
@@ -1575,8 +1577,8 @@ List the downloadable APKs generated from an app bundle version. Google Play
 produces split, standalone, universal, asset-pack-slice, and recovery APKs; this
 flattens the per-signing-key response into one entry per downloadable APK, each
 with a `download_id` and an `apk_type` (`split`, `standalone`, `universal`,
-`asset_pack_slice`, or `recovery`), and the module, split, variant, recovery action and
-signing certificate it belongs to. Read-only (available in read-only mode).
+`asset_pack_slice`, or `recovery`), and the module, split, variant, recovery action,
+signing certificate and devices (`targeting`, `variant_targeting`) it is for. Read-only (available in read-only mode).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

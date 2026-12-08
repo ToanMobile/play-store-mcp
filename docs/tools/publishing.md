@@ -172,7 +172,7 @@ halt_release(
 
 ## update_rollout
 
-Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft, which replaces an older release that is still in a staged rollout. If a release in its place looks newer, the tool refuses. With several version codes it compares the lowest ones that the two releases do not share.
+Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft, which replaces an older staged rollout, running or halted. If a release in its place may be newer, the tool refuses. With several version codes per release that is not always clear; use the Play Console then.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
