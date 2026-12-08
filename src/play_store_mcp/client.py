@@ -537,13 +537,19 @@ class ReleaseOptions:
 _DEFAULT_RELEASE = ReleaseOptions()
 
 
-def _versions(release: dict[str, Any]) -> list[int]:
-    """The version codes, highest first: the list of a newer release is greater.
+def _versions(release: dict[str, Any]) -> set[int]:
+    return {int(code) for code in release.get("versionCodes", [])}
 
-    The highest alone does not tell, because releases can share it (a watch APK that
-    did not change).
+
+def _newer_version(release: dict[str, Any], than: dict[str, Any]) -> int | None:
+    """The version code that makes ``release`` newer than another one, or None.
+
+    Compares the lowest codes that the two do not share. The highest can belong to a
+    watch or to one processor type, and be missing from or the same in a newer release.
     """
-    return sorted((int(code) for code in release.get("versionCodes", [])), reverse=True)
+    own = _versions(release) - _versions(than)
+    other = _versions(than) - _versions(release)
+    return min(own) if own and min(own) > min(other, default=0) else None
 
 
 def _limit_text(targeting: dict[str, Any]) -> str:
@@ -1349,9 +1355,9 @@ class PlayStoreClient:
                 raise
             current = {}  # no release yet; the update reports a track that does not exist
         live = [r for r in current.get("releases", []) if r.get("status") != "draft"]
-        if any(set(_versions(release)) <= set(_versions(r)) for r in live):
+        if any(_versions(release) <= _versions(r) for r in live):
             raise PlayStoreClientError(
-                f"Version {_versions(release)[0]} is already released on {track}"
+                f"Version {min(_versions(release))} is already released on {track}"
             )
         return [release, *live]
 
@@ -1970,6 +1976,7 @@ class PlayStoreClient:
                     error="VersionNotFound",
                 )
 
+            was_running = target.get("status") == "inProgress"
             if all_countries:
                 target.pop("countryTargeting", None)
             if country_targeting:
@@ -1990,18 +1997,19 @@ class PlayStoreClient:
 
             # A track has one full and one staged release. The target replaces the
             # one in its place if that is older, and an older staged release in any case.
+            # A running rollout is always newer than the full release.
             newer = [
-                release
+                version
                 for release in releases
                 if release.get("status") == target["status"]
-                and _versions(release) > _versions(target)
+                and (version := _newer_version(release, target))
             ]
-            if newer:
-                version = max(set(_versions(newer[0])) - set(_versions(target)))
+            if newer and not was_running:
                 raise PlayStoreClientError(
-                    f"Version {version} is newer and already "
+                    f"Version {newer[0]} is newer and already "
                     + (
-                        f"fully released on {track}. Version {version_code} cannot replace it"
+                        f"fully released on {track}. To go back to version {version_code}, use "
+                        "the Play Console"
                         if target["status"] == "completed"
                         else f"in a staged rollout on {track}. Halt or complete it first"
                     )
@@ -2011,7 +2019,7 @@ class PlayStoreClient:
                 if release is target:
                     return False
                 if release.get("status") == "inProgress":
-                    return _versions(release) <= _versions(target)
+                    return _newer_version(release, target) is None
                 return target["status"] == "completed" and release.get("status") == "completed"
 
             releases = [release for release in releases if not replaced(release)]

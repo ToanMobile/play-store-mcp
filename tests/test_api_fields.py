@@ -827,6 +827,32 @@ async def test_releases_that_share_their_highest_code_are_compared(releases, sta
         assert live in _put(releases)
 
 
+@pytest.mark.parametrize(
+    ("full", "codes", "status", "refused"),
+    [
+        (["7", "1007"], ["8"], "inProgress", False),  # the watch APK was dropped
+        (["1005", "2004"], ["1006"], "inProgress", False),
+        (["7", "1007"], ["8"], "draft", False),
+        (["10"], ["9", "10009"], "inProgress", False),  # Google runs it above 10 already
+        (["10"], ["9", "10009"], "draft", True),
+        (["10"], ["9"], "halted", True),
+    ],
+)
+async def test_a_high_code_for_other_devices_does_not_make_a_release_newer(
+    releases, full, codes, status, refused
+):
+    target = {"versionCodes": codes, "status": status}
+    live = {"versionCodes": full, "status": "completed"}
+    releases.answers["GET", PRODUCTION] = {"releases": [target, live]}
+    arguments = {"track": "production", "version_code": int(codes[0]), "rollout_percentage": 100}
+    result = await _call("update_rollout", **arguments)
+    if refused:
+        assert "Version 10 is newer" in result["error"]
+        assert releases.commits == 0
+    else:
+        assert _put(releases) == [{"versionCodes": codes, "status": "completed"}]
+
+
 async def test_the_first_draft_of_a_track(releases):
     releases.answers["GET", PRODUCTION] = _error(404)
     arguments = {"from_track": "beta", "to_track": "production", "version_code": 7}
