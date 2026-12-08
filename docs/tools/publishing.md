@@ -110,7 +110,7 @@ deploy_app_multilang(
 
 ## promote_release
 
-Promote a release from one track to another.
+Promote a release, with all its version codes, from one track to another.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -171,7 +171,7 @@ halt_release(
 
 ## update_rollout
 
-Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft.
+Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft, which replaces an older release that is still in a staged rollout.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

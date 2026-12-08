@@ -377,6 +377,7 @@ List all offers for a base plan. Read-only (available in read-only mode).
 | `package_name` | string | Yes | App package name |
 | `product_id` | string | Yes | Parent subscription product ID |
 | `base_plan_id` | string | Yes | Parent base plan ID (`-` wildcard lists offers across base plans) |
+| `include_regions` | bool | No | Include the price and availability in every region, not only their number (default: false) |
 
 ```python
 list_subscription_offers("com.example.myapp", product_id="premium", base_plan_id="monthly")
@@ -958,6 +959,7 @@ List all offers for a one-time product purchase option. Read-only (available in 
 | `package_name` | string | Yes | App package name |
 | `product_id` | string | Yes | Parent one-time product ID (`-` wildcard lists across products) |
 | `purchase_option_id` | string | Yes | Parent purchase option ID (`-` wildcard lists across purchase options) |
+| `include_regions` | bool | No | Include the discount and availability in every region, not only their number (default: false) |
 
 ```python
 list_purchase_option_offers("com.example.myapp", product_id="coins_pack", purchase_option_id="opt1")

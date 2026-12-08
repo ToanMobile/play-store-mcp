@@ -907,7 +907,7 @@ def promote_release(
     draft: bool = False,
     countries: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Promote a release from one track to another.
+    """Promote a release, with all its version codes, from one track to another.
 
     Args:
         package_name: App package name
@@ -1124,7 +1124,8 @@ def update_rollout(
     """Update the rollout percentage for a staged release.
 
     Use this to increase or decrease the percentage of users receiving an update.
-    Set to 100 to complete the rollout. This also publishes a draft release.
+    Set to 100 to complete the rollout. This also publishes a draft release. The release
+    replaces an older one that is still in a staged rollout on the track.
 
     Args:
         package_name: App package name
@@ -2032,7 +2033,7 @@ def get_review(
 
 
 def _summarize_regional_prices(base_plan: dict[str, Any]) -> dict[str, Any]:
-    """Replace a base plan's per-region price table with a count of its regions."""
+    """Replace the per-region prices of a base plan or offer phase with their count."""
     # Google's JSON omits empty repeated fields: no key means zero regions.
     summary = {key: value for key, value in base_plan.items() if key != "regionalConfigs"}
     configs = base_plan.get("regionalConfigs")
@@ -2880,13 +2881,18 @@ def list_purchase_option_offers(
     package_name: str,
     product_id: str,
     purchase_option_id: str,
+    include_regions: bool = False,
 ) -> list[dict[str, Any]]:
     """List all offers for a one-time product purchase option.
+
+    Regional settings are left out by default, because an offer has about 170 of
+    them; a count is in their place.
 
     Args:
         package_name: App package name
         product_id: Parent one-time product ID ('-' wildcard lists across products)
         purchase_option_id: Parent purchase option ID ('-' wildcard lists across options)
+        include_regions: Include the discount and availability in every region
 
     Returns:
         List of one-time product offers
@@ -2898,7 +2904,15 @@ def list_purchase_option_offers(
         product_id=product_id,
         purchase_option_id=purchase_option_id,
     )
-    return [offer.model_dump() for offer in offers]
+    if include_regions:
+        return [offer.model_dump() for offer in offers]
+    return [
+        {
+            **offer.model_dump(exclude={"regional_pricing_and_availability_configs"}),
+            "region_count": len(offer.regional_pricing_and_availability_configs),
+        }
+        for offer in offers
+    ]
 
 
 @mcp.tool(annotations=_READ_TOOL)
@@ -3535,13 +3549,18 @@ def list_subscription_offers(
     package_name: str,
     product_id: str,
     base_plan_id: str,
+    include_regions: bool = False,
 ) -> list[dict[str, Any]]:
     """List all offers for a subscription base plan.
+
+    Regional settings are left out by default, because an offer has about 170 of
+    them; a count is in their place. get_subscription_offer has them all.
 
     Args:
         package_name: App package name
         product_id: Parent subscription product ID
         base_plan_id: Parent base plan ID ('-' wildcard lists offers across base plans)
+        include_regions: Include the price and availability in every region
 
     Returns:
         List of subscription offers
@@ -3553,7 +3572,16 @@ def list_subscription_offers(
         product_id=product_id,
         base_plan_id=base_plan_id,
     )
-    return [offer.model_dump() for offer in offers]
+    if include_regions:
+        return [offer.model_dump() for offer in offers]
+    return [
+        {
+            **offer.model_dump(exclude={"regional_configs"}),
+            "phases": [_summarize_regional_prices(phase) for phase in offer.phases],
+            "region_count": len(offer.regional_configs),
+        }
+        for offer in offers
+    ]
 
 
 @mcp.tool(annotations=_WRITE_TOOL)

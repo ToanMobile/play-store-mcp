@@ -169,7 +169,7 @@ class SubscriptionPurchase(BaseModel):
         ),
     )
     acknowledgement_state: str | None = Field(None, description="Acknowledgement state (enum)")
-    order_id: str | None = Field(None, description="Latest successful order ID")
+    order_id: str | None = Field(None, description="Latest order ID")
     start_time: datetime | None = Field(None, description="Subscription start time")
     expiry_time: datetime | None = Field(None, description="Subscription expiry time")
     auto_renewing: bool = Field(False, description="Whether auto-renewing")

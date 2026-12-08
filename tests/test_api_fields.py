@@ -14,9 +14,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from fastmcp import Client, FastMCP
+from fastmcp.experimental.transforms.code_mode import CodeMode
 
 from play_store_mcp import client as client_module
 from play_store_mcp import server
+from play_store_mcp.review_notice import ReviewNoticeMiddleware
 from tests.test_write_tools import EDIT, PKG, ROOT, _call, _error, api  # noqa: F401 - fixture
 
 COMMIT = ("POST", f"{EDIT}:commit")
@@ -161,7 +164,7 @@ READS: list[tuple[str, str, dict[str, Any], str, str | None]] = [
     (
         "OneTimeProductOffer",
         "list_purchase_option_offers",
-        {"product_id": "life", "purchase_option_id": "buy"},
+        {"product_id": "life", "purchase_option_id": "buy", "include_regions": True},
         OPTION_OFFERS,
         "oneTimeProductOffers",
     ),
@@ -296,6 +299,29 @@ async def test_product_lists_name_translations_and_prices_instead_of_repeating_t
     assert (full["prices"], full["listings"]) == (product["prices"], product["listings"])
 
 
+async def test_offer_lists_count_regions_instead_of_repeating_them(play):
+    regions = [{"regionCode": "VN"}, {"regionCode": "US"}]
+    phase = {"duration": "P1Y", "regionalConfigs": regions}
+    offers = f"{SUBSCRIPTION}/basePlans/yearly/offers"
+    play.answers["GET", offers] = {
+        "subscriptionOffers": [{"phases": [phase], "regionalConfigs": regions}]
+    }
+    play.answers["GET", OPTION_OFFERS] = {
+        "oneTimeProductOffers": [{"regionalPricingAndAvailabilityConfigs": regions}]
+    }
+    plan = {"product_id": "pro", "base_plan_id": "yearly"}
+    [short] = (await _call("list_subscription_offers", **plan))["result"]
+    assert short["region_count"] == 2
+    assert short["phases"] == [{"duration": "P1Y", "regionalConfigCount": 2}]
+    assert "regional_configs" not in short
+    [full] = (await _call("list_subscription_offers", **plan, include_regions=True))["result"]
+    assert (full["phases"], full["regional_configs"]) == ([phase], regions)
+    option = {"product_id": "life", "purchase_option_id": "buy"}
+    [short] = (await _call("list_purchase_option_offers", **option))["result"]
+    assert short["region_count"] == 2
+    assert "regional_pricing_and_availability_configs" not in short
+
+
 # --- subscription purchases ------------------------------------------------------
 
 
@@ -308,6 +334,7 @@ async def test_the_status_comes_from_the_item_the_user_owns(play):
     play.answers["GET", PURCHASE] = {
         "subscriptionState": "SUBSCRIPTION_STATE_ON_HOLD",
         "etag": "e-1",
+        "latestOrderId": "GPA.old-field",
         "lineItems": [
             _item("addon", latestSuccessfulOrderId="GPA.addon"),
             _item("pro", autoRenewingPlan={"recurringPrice": {"currencyCode": "USD"}}),
@@ -637,6 +664,33 @@ async def test_a_partial_rollout_keeps_the_full_release(releases):
     assert _put(releases) == [{**STAGED, "userFraction": 0.5}, OLD]
 
 
+@pytest.mark.parametrize(("percentage", "kept"), [(100, []), (20, [OLD])])
+async def test_publishing_a_draft_replaces_an_older_staged_release(releases, percentage, kept):
+    draft = {"versionCodes": ["8"], "status": "draft"}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, STAGED, OLD]}
+    await _call("update_rollout", track="production", version_code=8, rollout_percentage=percentage)
+    [published, *others] = _put(releases)
+    assert published["versionCodes"] == ["8"]
+    assert others == kept
+
+
+async def test_a_newer_staged_release_and_other_drafts_are_left_alone(releases):
+    newer = {"versionCodes": ["9"], "status": "inProgress", "userFraction": 0.1}
+    draft = {"versionCodes": ["10"], "status": "draft"}
+    halted = {**STAGED, "status": "halted"}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, newer, halted, OLD]}
+    await _call("update_rollout", track="production", version_code=7, rollout_percentage=20)
+    assert _put(releases) == [draft, newer, {**STAGED, "userFraction": 0.2}, OLD]
+
+
+async def test_a_promotion_takes_every_version_code_of_the_release(releases):
+    source = {**STAGED, "versionCodes": ["7", "1007"]}
+    releases.answers["GET", f"{EDIT}/tracks/beta"] = {"releases": [source]}
+    await _call("promote_release", from_track="beta", to_track="production", version_code=7)
+    [sent] = _put(releases)
+    assert sent["versionCodes"] == ["7", "1007"]
+
+
 async def test_a_release_limited_to_countries_is_not_completed_by_accident(releases):
     limited = {**STAGED, "countryTargeting": {"countries": ["VN", "TH"]}}
     releases.answers["GET", PRODUCTION] = {"releases": [limited, OLD]}
@@ -780,6 +834,20 @@ async def test_parked_changes_are_reported_by_every_tool(releases, monkeypatch, 
     assert result["success"] is True
     assert "review_notice" not in result
     assert "changesNotSentForReview" not in releases.queries[-1]
+
+
+@pytest.mark.parametrize("returned", ["r['message']", "{'ok': r['success']}", "[1]"])
+async def test_the_notice_survives_a_code_mode_program(releases, monkeypatch, returned):
+    monkeypatch.setenv(client_module.NOT_SENT_FOR_REVIEW_ENV, "1")
+    releases.answers[COMMIT] = [ASKS, {"id": "e1"}]
+    tool, arguments = EDITS[0]
+    call = f"call_tool('{tool}', { ({'package_name': PKG} | arguments)!r})"
+    program = f"r = await {call}\nreturn {returned}"
+    coded = FastMCP("coded", middleware=[ReviewNoticeMiddleware()], transforms=[CodeMode()])
+    coded.tool(getattr(server, tool))
+    async with Client(coded) as client:
+        result = await client.call_tool("execute", {"code": program})
+    assert "NOT sent for review" in " ".join(block.text for block in result.content)
 
 
 async def test_an_unclear_second_commit_is_not_reported_as_parked(releases, monkeypatch):

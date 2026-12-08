@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > **Breaking — some results changed.** `get_subscription_status` no longer has
 > `cancel_reason` and `payment_state`, and subscriptions no longer have `status`. They were
 > always null. `list_voided_purchases` now includes subscription orders. A draft release
-> has `rollout_percentage` 0, not 100.
+> has `rollout_percentage` 0, not 100. `list_subscription_offers` and
+> `list_purchase_option_offers` return the number of regions unless `include_regions` is set.
 
 ### Fixed (fork) — Play tools hid data or sent the wrong thing
 - `update_rollout` to 100% failed when the track still had the previous full release,
@@ -38,7 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `regions_version` defaulted to `2022/02`, while Play is at `2026/01`. The current version
   is now read from Google, also for batch updates and price migrations that have none.
 - `list_voided_purchases` left out subscriptions.
-- `promote_release` reset the in-app update priority to 0 and dropped the release name.
+- `promote_release` reset the in-app update priority to 0 and dropped the release name. Of
+  a release with several version codes it promoted only one.
 - `patch_one_time_product` was described as creating products but could not.
 - Subscriptions, offers, one-time products, in-app products, orders, purchases, releases,
   users, external transactions and recovery actions now come with all their fields: for

@@ -529,6 +529,10 @@ class ReleaseOptions:
 _DEFAULT_RELEASE = ReleaseOptions()
 
 
+def _newest_version(release: dict[str, Any]) -> int:
+    return max((int(code) for code in release.get("versionCodes", [])), default=0)
+
+
 class _UnknownOutcomeError(PlayStoreClientError):
     """Google gave no clear answer to a write, so it may have taken effect."""
 
@@ -1699,7 +1703,8 @@ class PlayStoreClient:
 
             # Create new release for target track
             new_release: dict[str, Any] = {
-                "versionCodes": [str(version_code)],
+                # All of them: a release can have one for phones and one for watches.
+                "versionCodes": source_release["versionCodes"],
                 "releaseNotes": source_release.get("releaseNotes", []),
                 **{
                     key: source_release[key]
@@ -1909,9 +1914,17 @@ class PlayStoreClient:
             else:
                 target["status"] = "completed"
                 target.pop("userFraction", None)
-                # The track still has the previous full release, which this one
-                # replaces. Google refuses two completed releases.
-                releases = [r for r in releases if r is target or r.get("status") != "completed"]
+
+            # A track has one full and one staged release. The target replaces the
+            # one in its place, and an older staged release in any case.
+            def replaced(release: dict[str, Any]) -> bool:
+                if release is target:
+                    return False
+                if release.get("status") == "inProgress":
+                    return _newest_version(release) < _newest_version(target)
+                return target["status"] == "completed" and release.get("status") == "completed"
+
+            releases = [release for release in releases if not replaced(release)]
 
             # Update track
             self._execute(
@@ -2386,7 +2399,8 @@ class PlayStoreClient:
                 purchase_token=token,
                 subscription_state=result.get("subscriptionState"),
                 acknowledgement_state=result.get("acknowledgementState"),
-                order_id=item.get("latestSuccessfulOrderId") or result.get("latestOrderId"),
+                order_id=item.get("latestSuccessfulOrderId")
+                or (result.get("latestOrderId") if item else None),
                 auto_renewing=plan.get("autoRenewEnabled", False),
                 start_time=_parse_rfc3339(result.get("startTime")),
                 expiry_time=_parse_rfc3339(item.get("expiryTime")),
