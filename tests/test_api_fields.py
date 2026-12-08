@@ -901,6 +901,8 @@ async def test_releases_that_share_their_highest_code_are_compared(releases, sta
         (["1005", "2004"], ["1006"], "inProgress", False),
         (["7", "1007"], ["8"], "draft", True),  # not clear, so not replaced
         (["101", "50"], ["100"], "draft", True),
+        (["10", "300", "1000"], ["20", "200", "2000"], "draft", True),
+        (["10", "200", "1000"], ["20", "300", "2000"], "draft", False),
         (["7", "1007"], ["8", "1008"], "draft", False),
         (["10"], ["9", "10009"], "inProgress", False),  # Google runs it above 10 already
         (["10"], ["9", "10009"], "draft", True),
@@ -916,7 +918,7 @@ async def test_a_high_code_for_other_devices_does_not_make_a_release_newer(
     arguments = {"track": "production", "version_code": int(codes[0]), "rollout_percentage": 100}
     result = await _call("update_rollout", **arguments)
     if refused:
-        assert f"Version {max(map(int, full))} is already fully released" in result["error"]
+        assert "is already fully released on production and may be newer" in result["error"]
         # Not in two steps either.
         result = await _call("update_rollout", **{**arguments, "rollout_percentage": 50})
         assert "is already fully released" in result["error"]

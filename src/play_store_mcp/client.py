@@ -544,16 +544,16 @@ def _versions(release: dict[str, Any]) -> set[int]:
 def _newer_version(release: dict[str, Any], than: dict[str, Any]) -> int | None:
     """The version code that can make ``release`` newer than another one, or None.
 
-    Any code can belong to a watch or to one processor type, so neither the lowest nor
-    the highest tells the age. None means that both are older, shared codes aside.
+    Any code can belong to a watch or to one processor type, so no single one tells the
+    age. None means that every code is lower than its counterpart, shared codes aside.
     """
-    own = _versions(release) - _versions(than)
-    other = _versions(than) - _versions(release)
-    if not own:
-        return None
-    if min(own) > min(other, default=0):
-        return min(own)
-    return max(own) if max(own) > max(other, default=0) else None
+    own = sorted(_versions(release) - _versions(than))
+    other = sorted(_versions(than) - _versions(release))
+    if own and not other:
+        return own[0]
+    # Counted from the lowest and from the highest: one release can have more codes.
+    pairs = [*zip(own, other, strict=False), *zip(own[::-1], other[::-1], strict=False)]
+    return next((mine for mine, its in pairs if mine > its), None)
 
 
 def _target_values(targeting: dict[str, Any] | None) -> dict[str, Any] | None:
