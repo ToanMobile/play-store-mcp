@@ -94,7 +94,9 @@ Get detailed order/transaction information.
 get_order("com.example.myapp", order_id="GPA.1234-5678-9012")
 ```
 
-Returns: `order_id`, `product_id`, `purchase_time`, `purchase_state`, `purchase_token`, `quantity`
+Returns: `order_id`, `state`, `create_time`, `last_event_time`, `total`, `tax`,
+`developer_revenue`, `buyer_country`, `sales_channel`, `line_items` (product, price, tax,
+subscription or one-time details), `order_history` (refunds, cancellation), `purchase_token`
 
 ### get_expansion_file
 

@@ -15,6 +15,29 @@ The Play Store uses four release tracks:
 
 Releases typically flow: `internal` → `alpha` → `beta` → `production`
 
+## Release options
+
+`deploy_app`, `deploy_app_multilang` and `promote_release` also take:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `release_name` | string | version name | Name shown in the Play Console only |
+| `in_app_update_priority` | int | `0` | 0 to 5, read by the app's in-app update code. The Console cannot set it, and it cannot change after the rollout starts |
+| `draft` | bool | `false` | Create the release without publishing it. Publish it with `update_rollout` or in the Console |
+| `countries` | list | all | Limit a staged rollout on `production` to these countries, e.g. `["VN"]` |
+| `device_tier_config_id` | string | none | Only when deploying a bundle: device tier config ID, or `LATEST` |
+
+`promote_release` keeps the name and the update priority of the source release unless you
+give others.
+
+## After a rejection
+
+When Google has rejected an update, it may refuse to send further changes for review by
+itself. Every tool that changes a release or the store page then fails and says so. With
+`PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW=1` the change is saved instead, and the result has a
+`review_notice`: users get nothing until you send the changes for review under
+**Publishing overview** in the Play Console. The setting does nothing in other cases.
+
 ---
 
 ## deploy_app
@@ -118,7 +141,7 @@ Get release status for all tracks of an app.
 |---|---|---|---|
 | `package_name` | string | Yes | App package name |
 
-Returns a list of tracks, each containing their releases with status, version codes, rollout percentage, and release notes.
+Returns a list of tracks, each containing their releases with status, version codes, rollout percentage (0 for a draft), release notes, in-app update priority and country limits.
 
 ```python
 get_releases("com.example.myapp")
@@ -148,7 +171,7 @@ halt_release(
 
 ## update_rollout
 
-Update the rollout percentage for a staged release. Set to 100 to complete the rollout.
+Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -157,6 +180,7 @@ Update the rollout percentage for a staged release. Set to 100 to complete the r
 | `version_code` | int | Yes | Version code of the staged release |
 | `rollout_percentage` | float | Yes | New rollout percentage (0–100) |
 | `validate_only` | bool | No | Default `false`. Google checks the release, then it is discarded; nothing is published |
+| `all_countries` | bool | No | Default `false`. Remove the release's limit to certain countries. Needed to complete a release that has one |
 
 ```python
 # Increase rollout to 50%
@@ -187,7 +211,7 @@ Get app metadata including title, description, and developer info.
 | `package_name` | string | Yes | — | App package name |
 | `language` | string | No | `en-US` | Language code for localized content |
 
-Returns: `title`, `short_description`, `full_description`, `default_language`, `developer_name`, `developer_email`, `developer_website`
+Returns: `title`, `short_description`, `full_description`, `default_language`, `developer_name`, `developer_email`, `developer_website`, `developer_phone`
 
 ```python
 get_app_details("com.example.myapp", language="en-US")

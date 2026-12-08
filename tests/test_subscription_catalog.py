@@ -51,6 +51,8 @@ def _make_http_error(reason: str = "boom") -> HttpError:
 def _client(service: MagicMock) -> PlayStoreClient:
     client = PlayStoreClient(credentials_json={"type": "service_account"})
     client._service = service
+    prices = service.monetization.return_value.convertRegionPrices.return_value
+    prices.execute.return_value = {"regionVersion": {"version": "2026/01"}}
     return client
 
 
@@ -82,7 +84,6 @@ def test_get_subscription_success():
     assert isinstance(result, SubscriptionProduct)
     assert result.product_id == "premium_monthly"
     assert result.package_name == "com.example.app"
-    assert result.status is None
     assert result.base_plans == [{"basePlanId": "monthly", "state": "ACTIVE"}]
     _subs(service).get.assert_called_once_with(
         packageName="com.example.app", productId="premium_monthly"
@@ -98,7 +99,6 @@ def test_get_subscription_missing_fields():
 
     assert result.product_id == ""
     assert result.base_plans == []
-    assert result.status is None
 
 
 def test_get_subscription_http_error():
@@ -127,7 +127,7 @@ def test_create_subscription_success_defaults():
     _subs(service).create.assert_called_once_with(
         packageName="com.example.app",
         productId="premium_monthly",
-        regionsVersion_version="2022/02",
+        regionsVersion_version="2026/01",
         body=body,
     )
 
@@ -179,7 +179,8 @@ def test_patch_subscription_success():
         packageName="com.example.app",
         productId="premium_monthly",
         updateMask="listings",
-        regionsVersion_version="2022/02",
+        allowMissing=False,
+        regionsVersion_version="2026/01",
         body=body,
     )
 
@@ -202,6 +203,7 @@ def test_patch_subscription_custom_regions_version():
         packageName="com.example.app",
         productId="premium_monthly",
         updateMask="archived",
+        allowMissing=False,
         regionsVersion_version="2023/06",
         body=body,
     )
@@ -316,7 +318,8 @@ def test_batch_update_subscriptions_success():
 
     assert [s.product_id for s in result] == ["premium_monthly"]
     _subs(service).batchUpdate.assert_called_once_with(
-        packageName="com.example.app", body={"requests": requests}
+        packageName="com.example.app",
+        body={"requests": [{**requests[0], "regionsVersion": {"version": "2026/01"}}]},
     )
 
 
@@ -375,7 +378,7 @@ def test_tool_create_subscription(monkeypatch):
         package_name="com.example.app",
         product_id="premium_monthly",
         subscription=body,
-        regions_version="2022/02",
+        regions_version="",
     )
 
 
@@ -398,7 +401,8 @@ def test_tool_patch_subscription(monkeypatch):
         product_id="premium_monthly",
         subscription=body,
         update_mask="archived",
-        regions_version="2022/02",
+        regions_version="",
+        allow_missing=False,
     )
 
 

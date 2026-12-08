@@ -597,7 +597,10 @@ def test_tool_upload_bundle(monkeypatch):
     assert result["committed"] is True
     assert "note" not in result
     mc.upload_bundle.assert_called_once_with(
-        package_name="com.example.app", bundle_path="/data/build/app.aab", commit=True
+        package_name="com.example.app",
+        bundle_path="/data/build/app.aab",
+        commit=True,
+        device_tier_config_id="",
     )
 
 
@@ -616,7 +619,10 @@ def test_tool_upload_bundle_without_commit(monkeypatch):
     assert result["committed"] is False
     assert "nothing was published" in result["note"]
     mc.upload_bundle.assert_called_once_with(
-        package_name="com.example.app", bundle_path="/data/build/app.aab", commit=False
+        package_name="com.example.app",
+        bundle_path="/data/build/app.aab",
+        commit=False,
+        device_tier_config_id="",
     )
 
 

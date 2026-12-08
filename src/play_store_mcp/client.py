@@ -13,7 +13,9 @@ import ssl
 import tempfile
 import threading
 import time
-from datetime import UTC, datetime
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlsplit
@@ -82,7 +84,7 @@ from play_store_mcp.models import (
     ValidationResult,
     VoidedPurchase,
 )
-from play_store_mcp.text_safety import clean_optional, clean_text
+from play_store_mcp.text_safety import clean_json, clean_optional, clean_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -123,9 +125,6 @@ UPLOAD_TIMEOUT_ENV = "PLAY_STORE_MCP_UPLOAD_TIMEOUT"
 _MIME_TYPE_AAB = "application/octet-stream"
 _MIME_TYPE_APK = "application/vnd.android.package-archive"
 
-# Default schema version for regional pricing data
-DEFAULT_REGIONS_VERSION = "2022/02"
-
 # HTTP methods whose requests are safe to retry on an ambiguous server error
 # (500/503): repeating them cannot create a duplicate side effect. Non-idempotent
 # requests (POST: create, upload, acknowledge, consume, refund, revoke, defer,
@@ -161,6 +160,8 @@ _NETWORK_ERRORS: tuple[type[Exception], ...] = (
     google.auth.exceptions.GoogleAuthError,
 )
 
+_LOOKUP_ERRORS: tuple[type[Exception], ...] = (PlayStoreClientError, *_NETWORK_ERRORS)
+
 # What ``edits.commit`` does when the app has changes in review. Unset, the
 # parameter is not sent and Google's default applies (cancel that review and
 # submit everything).
@@ -191,10 +192,45 @@ def changes_in_review_behavior() -> str | None:
     return behavior
 
 
+# After a rejection, Google commits an edit only with ``changesNotSentForReview``.
+# The changes then wait until somebody sends them for review in the Play Console.
+# Google refuses the parameter in every other state, so it is sent only when
+# Google asks for it, and only if the operator allowed that.
+NOT_SENT_FOR_REVIEW_ENV = "PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW"
+NOT_SENT_NOTICE = (
+    "Saved, but NOT sent for review, so users do not get it yet. Open Publishing overview in "
+    "the Play Console and send the changes for review."
+)
+# Notices about the running tool call, or None outside of one. The list is
+# shared with the worker thread that runs the tool.
+review_notices: ContextVar[list[str] | None] = ContextVar("review_notices", default=None)
+
+
+def not_sent_for_review_allowed() -> bool:
+    """Whether PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW is on (default off)."""
+    value = os.environ.get(NOT_SENT_FOR_REVIEW_ENV, "")
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+# What subscriptionsv2 adds about a subscription that is not simply active
+_SUBSCRIPTION_STATE_CONTEXTS = (
+    "canceledStateContext",
+    "pausedStateContext",
+    "onHoldStateContext",
+    "inGracePeriodStateContext",
+)
+
+# The developer's declaration about an uploaded image (edits.images.upload)
+_AI_GENERATED = {
+    True: "aiGeneratedStateAiGeneratedDeveloperAttested",
+    False: "aiGeneratedStateNotAiGenerated",
+}
+
 # Revocation contexts for subscription refunds (Purchases.subscriptionsv2.revoke)
 _REVOCATION_CONTEXTS: dict[str, dict[str, dict]] = {
     "full": {"fullRefund": {}},
     "prorated": {"proratedRefund": {}},
+    "item": {"itemBasedRefund": {}},
 }
 
 
@@ -227,6 +263,60 @@ def _parse_rfc3339(value: str | None) -> datetime | None:
         return datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return None
+
+
+def _parse_millis(value: Any) -> datetime | None:
+    """Parse milliseconds since the epoch (a string in the API) to datetime, or None."""
+    return datetime.fromtimestamp(int(value) / 1000, tz=UTC) if value else None
+
+
+def _utc_time(name: str, value: str) -> tuple[datetime, bool]:
+    """An RFC3339 time or a date as UTC, and whether it was only a date."""
+    text = value.strip()
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError as e:
+        raise PlayStoreClientError(
+            f"{name} must be a date or an RFC3339 time, e.g. 2026-12-01 or 2026-12-01T08:00:00Z"
+        ) from e
+    moment = moment.astimezone(UTC) if moment.tzinfo else moment.replace(tzinfo=UTC)
+    return moment, re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", text) is not None
+
+
+def _voided_window(start_time: str, end_time: str) -> tuple[str | None, str | None]:
+    """startTime and endTime in ms for voidedpurchases.list, which reaches back 30 days.
+
+    None leaves Google's default: 30 days ago, and now. A date means the whole
+    day in UTC. Google refuses an end in the future, so that becomes now.
+    """
+    now = datetime.now(UTC)
+    # A minute less than 30 days: the limit moves while the request travels.
+    oldest = now - timedelta(days=30) + timedelta(minutes=1)
+    start, end = oldest, now
+    if start_time.strip():
+        start, is_date = _utc_time("start_time", start_time)
+        if start + timedelta(days=1 if is_date else 0, minutes=5) < oldest:
+            raise PlayStoreClientError("start_time is too old: Google keeps 30 days")
+        start = max(start, oldest)
+    if end_time.strip():
+        end, is_date = _utc_time("end_time", end_time)
+        end = min(end + timedelta(days=1 if is_date else 0), now)
+    if start >= end:
+        raise PlayStoreClientError(
+            "The period is empty: start_time must be before end_time and in the past, "
+            "and end_time within the last 30 days"
+        )
+    return (
+        str(int(start.timestamp() * 1000)) if start_time.strip() else None,
+        str(int(end.timestamp() * 1000)) if end < now else None,
+    )
+
+
+def _money_micros(money: dict[str, Any]) -> int | None:
+    """A Money resource in micros, or None if there is none. Google omits zero parts."""
+    if not money:
+        return None
+    return int(money.get("units", 0)) * 1_000_000 + int(money.get("nanos", 0)) // 1000
 
 
 def _parse_review(review_data: dict[str, Any]) -> Review | None:
@@ -388,6 +478,55 @@ _UNKNOWN_OUTCOME = "The change may have been applied: read the current state bef
 _LISTINGS_CHANGED = (
     "The listings changed after the preview, so nothing was deleted. Ask for a new preview."
 )
+
+
+@dataclass(frozen=True)
+class ReleaseOptions:
+    """What a new release can have besides its version, notes and percentage."""
+
+    name: str = ""
+    in_app_update_priority: int | None = None
+    draft: bool = False
+    countries: tuple[str, ...] = ()
+
+    def problem(self, track: str, rollout_percentage: float) -> str | None:
+        """Why Google would refuse these options, or None."""
+        priority = self.in_app_update_priority
+        if priority is not None and not 0 <= priority <= 5:
+            return "in_app_update_priority must be from 0 to 5"
+        if self.draft and (rollout_percentage < 100 or self.countries):
+            return (
+                "A draft has no rollout_percentage or countries. Set them when you publish it, "
+                "with update_rollout or in the Play Console"
+            )
+        if not self.countries:
+            return None
+        if not all(re.fullmatch(r"[A-Z]{2}", code) for code in self.countries):
+            return "countries must be two-letter codes in capitals, e.g. VN"
+        if track != "production" or rollout_percentage >= 100:
+            return (
+                "Google limits a release to countries only during a staged rollout on the "
+                "production track (rollout_percentage below 100)"
+            )
+        return None
+
+    def fields(self, rollout_percentage: float) -> dict[str, Any]:
+        """Status, rollout and options as TrackRelease fields."""
+        fields: dict[str, Any] = {"status": "completed"}
+        if self.draft:
+            fields = {"status": "draft"}
+        elif rollout_percentage < 100:
+            fields = {"status": "inProgress", "userFraction": rollout_percentage / 100.0}
+        if self.name.strip():
+            fields["name"] = self.name.strip()
+        if self.in_app_update_priority is not None:
+            fields["inAppUpdatePriority"] = self.in_app_update_priority
+        if self.countries:
+            fields["countryTargeting"] = {"countries": list(self.countries)}
+        return fields
+
+
+_DEFAULT_RELEASE = ReleaseOptions()
 
 
 class _UnknownOutcomeError(PlayStoreClientError):
@@ -1113,8 +1252,10 @@ class PlayStoreClient:
         """Commit an edit.
 
         ``PLAY_STORE_MCP_CHANGES_IN_REVIEW`` decides what happens to changes
-        already in review (see ``changes_in_review_behavior``). Without a clear
-        answer from Google the error says that the change may have been applied.
+        already in review (see ``changes_in_review_behavior``), and
+        ``PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW`` what happens after a rejection.
+        Without a clear answer from Google the error says that the change may
+        have been applied.
 
         Args:
             package_name: App package name.
@@ -1126,7 +1267,24 @@ class PlayStoreClient:
         if behavior is not None:
             kwargs["changesInReviewBehavior"] = behavior
         try:
-            self._execute(service.edits().commit(**kwargs))
+            try:
+                self._execute(service.edits().commit(**kwargs))
+            except HttpError as e:
+                if e.resp.status != 400 or "changesNotSentForReview" not in str(e):
+                    raise
+                if not not_sent_for_review_allowed():
+                    raise PlayStoreClientError(
+                        "Google cannot send changes of this app for review automatically, "
+                        "which happens after a rejection. Nothing was changed. Solve it in the "
+                        f"Play Console, or run the server with {NOT_SENT_FOR_REVIEW_ENV}=1 to "
+                        "save changes that you then send for review in the Console"
+                    ) from e
+                # The refused commit left the edit as it was.
+                self._execute(service.edits().commit(**kwargs, changesNotSentForReview=True))
+                self._logger.warning("Committed without review", package_name=package_name)
+                notices = review_notices.get()
+                if notices is not None:
+                    notices.append(NOT_SENT_NOTICE)
         except (HttpError, *_NETWORK_ERRORS) as e:
             if not _outcome_unknown(e):
                 raise
@@ -1291,8 +1449,14 @@ class PlayStoreClient:
                             status=release_data.get("status", "unknown"),
                             version_codes=[int(vc) for vc in release_data.get("versionCodes", [])],
                             version_name=release_data.get("name"),
-                            rollout_percentage=(release_data.get("userFraction", 1.0) * 100),
+                            rollout_percentage=(
+                                0.0
+                                if release_data.get("status") == "draft"
+                                else release_data.get("userFraction", 1.0) * 100
+                            ),
                             release_notes=release_notes,
+                            in_app_update_priority=release_data.get("inAppUpdatePriority", 0),
+                            country_targeting=release_data.get("countryTargeting"),
                         )
                     )
 
@@ -1316,15 +1480,13 @@ class PlayStoreClient:
         rollout_percentage: float,
         release_notes: str | dict[str, str] | None,
         release_notes_language: str,
+        options: ReleaseOptions,
     ) -> dict[str, Any]:
         """Build the release body for edits().tracks().update() from upload results."""
-        release_body: dict[str, Any] = {"versionCodes": [str(version_code)]}
-
-        if rollout_percentage < 100:
-            release_body["status"] = "inProgress"
-            release_body["userFraction"] = rollout_percentage / 100.0
-        else:
-            release_body["status"] = "completed"
+        release_body: dict[str, Any] = {
+            "versionCodes": [str(version_code)],
+            **options.fields(rollout_percentage),
+        }
 
         # Handle release notes - support both string and dict formats
         if release_notes:
@@ -1351,6 +1513,8 @@ class PlayStoreClient:
         rollout_percentage: float = 100.0,
         *,
         validate_only: bool = False,
+        options: ReleaseOptions = _DEFAULT_RELEASE,
+        device_tier_config_id: str = "",
     ) -> DeploymentResult:
         """Deploy an APK or AAB to a track.
 
@@ -1363,6 +1527,8 @@ class PlayStoreClient:
             release_notes_language: Language code for release notes (used only if release_notes is a string).
             rollout_percentage: Rollout percentage (0-100).
             validate_only: Have Google check the release, then discard it.
+            options: Name, in-app update priority, draft and countries.
+            device_tier_config_id: Device tier config for a bundle, or "LATEST".
 
         Returns:
             Deployment result.
@@ -1398,10 +1564,15 @@ class PlayStoreClient:
             media = MediaFileUpload(file_path, mimetype=content_type, resumable=True)
 
             if is_bundle:
+                upload_arguments: dict[str, Any] = {
+                    "packageName": package_name,
+                    "editId": edit_id,
+                    "media_body": media,
+                }
+                if device_tier_config_id.strip():
+                    upload_arguments["deviceTierConfigId"] = device_tier_config_id.strip()
                 upload_response = self._execute(
-                    service.edits()
-                    .bundles()
-                    .upload(packageName=package_name, editId=edit_id, media_body=media),
+                    service.edits().bundles().upload(**upload_arguments),
                     upload=True,
                 )
             else:
@@ -1416,7 +1587,11 @@ class PlayStoreClient:
             self._logger.info("Upload complete", version_code=uploaded_version_code)
 
             release_body = self._build_release_body(
-                uploaded_version_code, rollout_percentage, release_notes, release_notes_language
+                uploaded_version_code,
+                rollout_percentage,
+                release_notes,
+                release_notes_language,
+                options,
             )
 
             # Update track
@@ -1438,7 +1613,12 @@ class PlayStoreClient:
                 package_name=package_name,
                 track=track,
                 version_code=uploaded_version_code,
-                message=f"Successfully deployed version {uploaded_version_code} to {track}",
+                message=(
+                    f"Successfully created a draft of version {uploaded_version_code} on {track}. "
+                    "It is not published"
+                    if options.draft
+                    else f"Successfully deployed version {uploaded_version_code} to {track}"
+                ),
             )
             return self._finish_release(edit_id, result, validate_only=validate_only)
 
@@ -1461,6 +1641,7 @@ class PlayStoreClient:
         rollout_percentage: float = 100.0,
         *,
         validate_only: bool = False,
+        options: ReleaseOptions = _DEFAULT_RELEASE,
     ) -> DeploymentResult:
         """Promote a release from one track to another.
 
@@ -1471,6 +1652,8 @@ class PlayStoreClient:
             version_code: Version code to promote.
             rollout_percentage: Rollout percentage for the target track.
             validate_only: Have Google check the release, then discard it.
+            options: Draft, countries, name and in-app update priority. The last two
+                are those of the source release unless given.
 
         Returns:
             Deployment result.
@@ -1518,13 +1701,13 @@ class PlayStoreClient:
             new_release: dict[str, Any] = {
                 "versionCodes": [str(version_code)],
                 "releaseNotes": source_release.get("releaseNotes", []),
+                **{
+                    key: source_release[key]
+                    for key in ("name", "inAppUpdatePriority")
+                    if key in source_release
+                },
+                **options.fields(rollout_percentage),
             }
-
-            if rollout_percentage < 100:
-                new_release["status"] = "inProgress"
-                new_release["userFraction"] = rollout_percentage / 100.0
-            else:
-                new_release["status"] = "completed"
 
             # Update target track
             self._execute(
@@ -1544,7 +1727,13 @@ class PlayStoreClient:
                 package_name=package_name,
                 track=to_track,
                 version_code=version_code,
-                message=f"Successfully promoted version {version_code} from {from_track} to {to_track}",
+                message=(
+                    f"Successfully created a draft of version {version_code} on {to_track}. "
+                    "It is not published"
+                    if options.draft
+                    else f"Successfully promoted version {version_code} from {from_track} "
+                    f"to {to_track}"
+                ),
             )
             return self._finish_release(edit_id, result, validate_only=validate_only)
 
@@ -1650,6 +1839,7 @@ class PlayStoreClient:
         rollout_percentage: float,
         *,
         validate_only: bool = False,
+        all_countries: bool = False,
     ) -> DeploymentResult:
         """Update the rollout percentage for a staged release.
 
@@ -1659,6 +1849,7 @@ class PlayStoreClient:
             version_code: Version code to update.
             rollout_percentage: New rollout percentage (0-100).
             validate_only: Have Google check the release, then discard it.
+            all_countries: Remove the release's limit to certain countries.
 
         Returns:
             Deployment result.
@@ -1683,20 +1874,16 @@ class PlayStoreClient:
 
             # Find and update the release
             releases = current_track.get("releases", [])
-            updated = False
-            for release in releases:
-                version_codes = [int(vc) for vc in release.get("versionCodes", [])]
-                if version_code in version_codes:
-                    if rollout_percentage >= 100:
-                        release["status"] = "completed"
-                        release.pop("userFraction", None)
-                    else:
-                        release["status"] = "inProgress"
-                        release["userFraction"] = rollout_percentage / 100.0
-                    updated = True
-                    break
+            target = next(
+                (
+                    release
+                    for release in releases
+                    if version_code in [int(vc) for vc in release.get("versionCodes", [])]
+                ),
+                None,
+            )
 
-            if not updated:
+            if target is None:
                 self._delete_edit(package_name, edit_id)
                 return DeploymentResult(
                     success=False,
@@ -1706,6 +1893,25 @@ class PlayStoreClient:
                     message=f"Version {version_code} not found in {track}",
                     error="VersionNotFound",
                 )
+
+            if all_countries:
+                target.pop("countryTargeting", None)
+            if rollout_percentage < 100:
+                target["status"] = "inProgress"
+                target["userFraction"] = rollout_percentage / 100.0
+            elif "countryTargeting" in target:
+                # Google allows the limit only during a staged rollout.
+                countries = ", ".join(target["countryTargeting"].get("countries", []))
+                raise PlayStoreClientError(
+                    f"Version {version_code} is limited to {countries or 'some countries'}. "
+                    "Completing it releases it everywhere: pass all_countries=true to do that"
+                )
+            else:
+                target["status"] = "completed"
+                target.pop("userFraction", None)
+                # The track still has the previous full release, which this one
+                # replaces. Google refuses two completed releases.
+                releases = [r for r in releases if r is target or r.get("status") != "completed"]
 
             # Update track
             self._execute(
@@ -1779,6 +1985,7 @@ class PlayStoreClient:
                 developer_name=None,  # edits.details API has no developer name field
                 developer_email=details.get("contactEmail"),
                 developer_website=details.get("contactWebsite"),
+                developer_phone=details.get("contactPhone"),
             )
         except HttpError as e:
             self._logger.exception("Failed to fetch app details", error=str(e))
@@ -1876,6 +2083,38 @@ class PlayStoreClient:
         except HttpError as e:
             self._logger.exception("Failed to convert region prices", error=str(e))
             raise PlayStoreClientError(f"Failed to convert region prices: {e.reason}") from e
+
+    def _regions_version(self, package_name: str, requested: str = "") -> str:
+        """``requested``, or the version of Play's region list that is current now.
+
+        Google raises the version when a country or its currency changes, so a
+        fixed default goes stale. Reading it is a price calculation.
+        """
+        if requested.strip():
+            return requested.strip()
+        advice = "Nothing was changed. Pass the regions version yourself, e.g. 2026/01."
+        try:
+            answer = self.convert_region_prices(package_name, currency_code="USD", units=1)
+        except _LOOKUP_ERRORS as e:
+            raise PlayStoreClientError(
+                f"Could not read Play's current regions version ({e}). {advice}"
+            ) from e
+        version = answer.get("regionVersion", {}).get("version")
+        if not version:
+            raise PlayStoreClientError(f"Google did not return a regions version. {advice}")
+        return str(version)
+
+    def _with_regions_version(
+        self, package_name: str, requests: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """``requests`` with the current regions version where a request has none."""
+        if all(request.get("regionsVersion") for request in requests):
+            return requests
+        current = {"version": self._regions_version(package_name)}
+        return [
+            request if request.get("regionsVersion") else {**request, "regionsVersion": current}
+            for request in requests
+        ]
 
     def get_reviews(
         self,
@@ -2085,11 +2324,7 @@ class PlayStoreClient:
                     kwargs["pageToken"] = page_token
                 result = self._execute(service.monetization().subscriptions().list(**kwargs))
                 subscriptions.extend(
-                    SubscriptionProduct(
-                        product_id=sub_data.get("productId", ""),
-                        package_name=package_name,
-                        base_plans=sub_data.get("basePlans", []),
-                    )
+                    self._parse_subscription(package_name, sub_data)
                     for sub_data in result.get("subscriptions", [])
                 )
                 page_token = result.get("nextPageToken")
@@ -2131,34 +2366,43 @@ class PlayStoreClient:
                 service.purchases().subscriptionsv2().get(packageName=package_name, token=token)
             )
 
-            line_items = result.get("lineItems", [])
-            auto_renewing = any(
-                item.get("productId") == subscription_id
-                and item.get("autoRenewingPlan", {}).get("autoRenewEnabled", False)
-                for item in line_items
-            )
-
-            # Expiry is per line item; use the one for this subscription. If no
-            # line item matches, the purchase isn't for this subscription id, so
-            # leave expiry unset rather than reporting another product's expiry
-            # (keeps it consistent with auto_renewing above).
-            expiry_raw = next(
-                (
-                    item.get("expiryTime")
-                    for item in line_items
-                    if item.get("productId") == subscription_id
-                ),
-                None,
-            )
+            # Order, expiry, renewal and price are per line item. Without an item for
+            # this subscription they stay unset rather than show another product's.
+            items = [
+                item
+                for item in result.get("lineItems", [])
+                if item.get("productId") == subscription_id
+            ]
+            # A plan change that has not happened yet can add a second item for the
+            # same product, which has no order: prefer the one the user owns.
+            owned = [item for item in items if item.get("latestSuccessfulOrderId")]
+            item: dict[str, Any] = next(iter(owned or items), {})
+            plan = item.get("autoRenewingPlan", {})
+            price = plan.get("recurringPrice", {})
 
             return SubscriptionPurchase(
                 package_name=package_name,
                 subscription_id=subscription_id,
                 purchase_token=token,
-                order_id=result.get("latestOrderId"),
-                auto_renewing=auto_renewing,
+                subscription_state=result.get("subscriptionState"),
+                acknowledgement_state=result.get("acknowledgementState"),
+                order_id=item.get("latestSuccessfulOrderId") or result.get("latestOrderId"),
+                auto_renewing=plan.get("autoRenewEnabled", False),
                 start_time=_parse_rfc3339(result.get("startTime")),
-                expiry_time=_parse_rfc3339(expiry_raw),
+                expiry_time=_parse_rfc3339(item.get("expiryTime")),
+                price_currency=price.get("currencyCode"),
+                price_amount_micros=_money_micros(price),
+                region_code=result.get("regionCode"),
+                etag=result.get("etag"),
+                linked_purchase_token=result.get("linkedPurchaseToken"),
+                test_purchase="testPurchase" in result,
+                line_items=result.get("lineItems", []),
+                # The cancel survey can hold text the user typed.
+                state_context=clean_json(
+                    {key: result[key] for key in _SUBSCRIPTION_STATE_CONTEXTS if key in result}
+                ),
+                external_account_identifiers=result.get("externalAccountIdentifiers"),
+                out_of_app_purchase_context=result.get("outOfAppPurchaseContext"),
             )
 
         except HttpError as e:
@@ -2169,17 +2413,28 @@ class PlayStoreClient:
         self,
         package_name: str,
         max_results: int = 100,
+        *,
+        include_subscriptions: bool = True,
+        start_time: str = "",
+        end_time: str = "",
+        include_partial_refunds: bool = False,
     ) -> list[VoidedPurchase]:
         """List voided purchases.
 
         Args:
             package_name: App package name.
             max_results: Maximum results to return.
+            include_subscriptions: Also list voided subscription orders, which
+                Google leaves out by default.
+            start_time: Date or RFC3339 time, at most 30 days ago (default: 30 days ago).
+            end_time: Date (inclusive) or RFC3339 time (default: now).
+            include_partial_refunds: Also list refunds of a part of the quantity.
 
         Returns:
             List of voided purchases.
         """
         self._logger.info("Listing voided purchases", package_name=package_name)
+        oldest, newest = _voided_window(start_time, end_time)
         service = self._get_service()
 
         try:
@@ -2188,7 +2443,16 @@ class PlayStoreClient:
             # loop until max_results collected (or the results are exhausted).
             token: str | None = None
             while len(voided) < max_results:
-                kwargs: dict[str, Any] = {"packageName": package_name, "maxResults": max_results}
+                kwargs: dict[str, Any] = {
+                    "packageName": package_name,
+                    "maxResults": max_results,
+                    "type": 1 if include_subscriptions else 0,
+                    "includeQuantityBasedPartialRefund": include_partial_refunds,
+                }
+                if oldest:
+                    kwargs["startTime"] = oldest
+                if newest:
+                    kwargs["endTime"] = newest
                 if token:
                     kwargs["token"] = token
                 result = self._execute(service.purchases().voidedpurchases().list(**kwargs))
@@ -2199,11 +2463,9 @@ class PlayStoreClient:
                         order_id=purchase.get("orderId"),
                         voided_reason=purchase.get("voidedReason"),
                         voided_source=purchase.get("voidedSource"),
-                        voided_time=datetime.fromtimestamp(
-                            int(purchase.get("voidedTimeMillis")) / 1000, tz=UTC
-                        )
-                        if purchase.get("voidedTimeMillis")
-                        else None,
+                        voided_time=_parse_millis(purchase.get("voidedTimeMillis")),
+                        purchase_time=_parse_millis(purchase.get("purchaseTimeMillis")),
+                        voided_quantity=purchase.get("voidedQuantity"),
                     )
                     for purchase in result.get("voidedPurchases", [])
                 )
@@ -2245,12 +2507,6 @@ class PlayStoreClient:
                 .get(packageName=package_name, productId=product_id, token=token)
             )
 
-            purchase_time = (
-                datetime.fromtimestamp(int(result["purchaseTimeMillis"]) / 1000, tz=UTC)
-                if result.get("purchaseTimeMillis")
-                else None
-            )
-
             return ProductPurchase(
                 package_name=package_name,
                 product_id=product_id,
@@ -2259,11 +2515,14 @@ class PlayStoreClient:
                 purchase_state=result.get("purchaseState"),
                 consumption_state=result.get("consumptionState"),
                 acknowledgement_state=result.get("acknowledgementState"),
-                purchase_time=purchase_time,
+                purchase_time=_parse_millis(result.get("purchaseTimeMillis")),
                 purchase_type=result.get("purchaseType"),
                 quantity=result.get("quantity"),
                 region_code=result.get("regionCode"),
                 developer_payload=result.get("developerPayload"),
+                refundable_quantity=result.get("refundableQuantity"),
+                obfuscated_external_account_id=result.get("obfuscatedExternalAccountId"),
+                obfuscated_external_profile_id=result.get("obfuscatedExternalProfileId"),
             )
 
         except HttpError as e:
@@ -2478,6 +2737,8 @@ class PlayStoreClient:
         token: str,
         defer_duration: str,
         etag: str,
+        *,
+        validate_only: bool = False,
     ) -> SubscriptionActionResult:
         """Defer a subscription purchase's next renewal.
 
@@ -2486,12 +2747,16 @@ class PlayStoreClient:
             token: Purchase token.
             defer_duration: Duration to defer, e.g. "604800s" (7 days).
             etag: Current etag of the subscription purchase.
+            validate_only: Have Google return the new expiry without deferring.
 
         Returns:
             Action result with success status and new expiry details.
         """
         self._logger.info("Deferring subscription purchase", package_name=package_name)
         service = self._get_service()
+        context: dict[str, Any] = {"deferDuration": defer_duration, "etag": etag}
+        if validate_only:
+            context["validateOnly"] = True
 
         try:
             result = self._execute(
@@ -2500,7 +2765,7 @@ class PlayStoreClient:
                 .defer(
                     packageName=package_name,
                     token=token,
-                    body={"deferralContext": {"deferDuration": defer_duration, "etag": etag}},
+                    body={"deferralContext": context},
                 )
             )
 
@@ -2509,7 +2774,11 @@ class PlayStoreClient:
                 package_name=package_name,
                 purchase_token=token,
                 action="defer",
-                message="Subscription deferred",
+                message=(
+                    "Checked only: nothing was deferred"
+                    if validate_only
+                    else "Subscription deferred"
+                ),
                 details={"itemExpiryTimeDetails": result.get("itemExpiryTimeDetails", [])},
             )
 
@@ -2528,13 +2797,16 @@ class PlayStoreClient:
         package_name: str,
         token: str,
         refund_type: str = "full",
+        product_id: str = "",
     ) -> SubscriptionActionResult:
         """Revoke (refund) a subscription purchase.
 
         Args:
             package_name: App package name.
             token: Purchase token.
-            refund_type: "full" or "prorated".
+            refund_type: "full" or "prorated" for every item of the purchase, or
+                "item" for the one in product_id.
+            product_id: The item to refund and revoke; only with "item".
 
         Returns:
             Action result with success status.
@@ -2542,6 +2814,16 @@ class PlayStoreClient:
         self._logger.info(
             "Revoking subscription purchase", package_name=package_name, refund_type=refund_type
         )
+        # A product ID with another type would refund more than the caller named.
+        if (refund_type == "item") != bool(product_id.strip()):
+            return SubscriptionActionResult(
+                success=False,
+                package_name=package_name,
+                purchase_token=token,
+                action="revoke",
+                message="refund_type 'item' needs product_id, and the other types do not take one",
+                error="InvalidRefundType",
+            )
         if refund_type not in _REVOCATION_CONTEXTS:
             return SubscriptionActionResult(
                 success=False,
@@ -2554,6 +2836,9 @@ class PlayStoreClient:
                 ),
                 error="InvalidRefundType",
             )
+        context = _REVOCATION_CONTEXTS[refund_type]
+        if refund_type == "item":
+            context = {"itemBasedRefund": {"productId": product_id.strip()}}
         service = self._get_service()
 
         try:
@@ -2563,7 +2848,7 @@ class PlayStoreClient:
                 .revoke(
                     packageName=package_name,
                     token=token,
-                    body={"revocationContext": _REVOCATION_CONTEXTS[refund_type]},
+                    body={"revocationContext": context},
                 )
             )
 
@@ -2613,6 +2898,7 @@ class PlayStoreClient:
                 package_name=package_name,
                 purchase_token=token,
                 order_id=result.get("orderId"),
+                purchase_state=result.get("purchaseStateContext", {}).get("purchaseState"),
                 acknowledgement_state=result.get("acknowledgementState"),
                 purchase_completion_time=result.get("purchaseCompletionTime"),
                 region_code=result.get("regionCode"),
@@ -2784,14 +3070,24 @@ class PlayStoreClient:
             title=default_listing.get("title"),
             description=default_listing.get("description"),
             default_price=default_price,
+            prices=product_data.get("prices", {}),
+            listings=listings,
+            tax_and_compliance_settings=product_data.get("managedProductTaxesAndComplianceSettings")
+            or product_data.get("subscriptionTaxesAndComplianceSettings"),
         )
 
-    def create_in_app_product(self, package_name: str, product: dict[str, Any]) -> InAppProduct:
+    def create_in_app_product(
+        self,
+        package_name: str,
+        product: dict[str, Any],
+        auto_convert_missing_prices: bool = False,
+    ) -> InAppProduct:
         """Create a new in-app product.
 
         Args:
             package_name: App package name.
             product: In-app product body (InAppProduct resource).
+            auto_convert_missing_prices: Fill missing regional prices from the default price.
 
         Returns:
             The created in-app product.
@@ -2801,7 +3097,11 @@ class PlayStoreClient:
 
         try:
             result = self._execute(
-                service.inappproducts().insert(packageName=package_name, body=product)
+                service.inappproducts().insert(
+                    packageName=package_name,
+                    autoConvertMissingPrices=auto_convert_missing_prices,
+                    body=product,
+                )
             )
             return self._parse_in_app_product(package_name, result)
 
@@ -2815,6 +3115,7 @@ class PlayStoreClient:
         sku: str,
         product: dict[str, Any],
         auto_convert_missing_prices: bool = False,
+        allow_missing: bool = False,
     ) -> InAppProduct:
         """Update (replace) an existing in-app product.
 
@@ -2824,6 +3125,7 @@ class PlayStoreClient:
             product: In-app product body (InAppProduct resource).
             auto_convert_missing_prices: If True, auto-convert prices for regions
                 without a specified price based on the default price.
+            allow_missing: Create the product if it does not exist.
 
         Returns:
             The updated in-app product.
@@ -2837,6 +3139,7 @@ class PlayStoreClient:
                     packageName=package_name,
                     sku=sku,
                     autoConvertMissingPrices=auto_convert_missing_prices,
+                    allowMissing=allow_missing,
                     body=product,
                 )
             )
@@ -2847,7 +3150,11 @@ class PlayStoreClient:
             raise PlayStoreClientError(f"Failed to update in-app product: {e.reason}") from e
 
     def patch_in_app_product(
-        self, package_name: str, sku: str, product: dict[str, Any]
+        self,
+        package_name: str,
+        sku: str,
+        product: dict[str, Any],
+        auto_convert_missing_prices: bool = False,
     ) -> InAppProduct:
         """Partially update an existing in-app product.
 
@@ -2855,6 +3162,7 @@ class PlayStoreClient:
             package_name: App package name.
             sku: Product SKU.
             product: Partial in-app product body (InAppProduct resource).
+            auto_convert_missing_prices: Fill missing regional prices from the default price.
 
         Returns:
             The patched in-app product.
@@ -2864,7 +3172,12 @@ class PlayStoreClient:
 
         try:
             result = self._execute(
-                service.inappproducts().patch(packageName=package_name, sku=sku, body=product)
+                service.inappproducts().patch(
+                    packageName=package_name,
+                    sku=sku,
+                    autoConvertMissingPrices=auto_convert_missing_prices,
+                    body=product,
+                )
             )
             return self._parse_in_app_product(package_name, result)
 
@@ -2988,6 +3301,8 @@ class PlayStoreClient:
             purchase_options=data.get("purchaseOptions", []),
             offer_tags=data.get("offerTags", []),
             restricted_payment_countries=data.get("restrictedPaymentCountries"),
+            tax_and_compliance_settings=data.get("taxAndComplianceSettings"),
+            regions_version=data.get("regionsVersion", {}).get("version"),
         )
 
     def get_one_time_product(self, package_name: str, product_id: str) -> OneTimeProduct:
@@ -3090,16 +3405,20 @@ class PlayStoreClient:
         product_id: str,
         product: dict[str, Any],
         update_mask: str,
-        regions_version: str = DEFAULT_REGIONS_VERSION,
+        regions_version: str = "",
+        *,
+        allow_missing: bool = False,
     ) -> OneTimeProduct:
-        """Create or update a one-time product (patch is create-or-update).
+        """Update a one-time product, or with ``allow_missing`` create it.
 
         Args:
             package_name: App package name.
             product_id: One-time product ID.
             product: Partial OneTimeProduct resource body.
             update_mask: Comma-separated list of fields to update.
-            regions_version: Version of available regions to use for regional prices.
+            regions_version: Version of available regions the prices were made for
+                (default: the current one, from Google).
+            allow_missing: Create it if it does not exist; update_mask is then ignored.
 
         Returns:
             The patched one-time product.
@@ -3117,7 +3436,8 @@ class PlayStoreClient:
                     packageName=package_name,
                     productId=product_id,
                     updateMask=update_mask,
-                    regionsVersion_version=regions_version,
+                    allowMissing=allow_missing,
+                    regionsVersion_version=self._regions_version(package_name, regions_version),
                     body=product,
                 )
             )
@@ -3188,7 +3508,10 @@ class PlayStoreClient:
             result = self._execute(
                 service.monetization()
                 .onetimeproducts()
-                .batchUpdate(packageName=package_name, body={"requests": requests})
+                .batchUpdate(
+                    packageName=package_name,
+                    body={"requests": self._with_regions_version(package_name, requests)},
+                )
             )
 
             return [
@@ -3356,6 +3679,11 @@ class PlayStoreClient:
             offer_tags=[
                 tag["tag"] for tag in data.get("offerTags", []) if tag.get("tag") is not None
             ],
+            discounted_offer=data.get("discountedOffer"),
+            pre_order_offer=data.get("preOrderOffer"),
+            regional_pricing_and_availability_configs=data.get(
+                "regionalPricingAndAvailabilityConfigs", []
+            ),
             regions_version=data.get("regionsVersion", {}).get("version"),
         )
 
@@ -3648,7 +3976,7 @@ class PlayStoreClient:
                     packageName=package_name,
                     productId=product_id,
                     purchaseOptionId=purchase_option_id,
-                    body={"requests": requests},
+                    body={"requests": self._with_regions_version(package_name, requests)},
                 )
             )
             return [
@@ -3783,8 +4111,10 @@ class PlayStoreClient:
         return SubscriptionProduct(
             product_id=data.get("productId", ""),
             package_name=package_name,
-            status=None,
             base_plans=data.get("basePlans", []),
+            listings=data.get("listings", []),
+            tax_and_compliance_settings=data.get("taxAndComplianceSettings"),
+            restricted_payment_countries=data.get("restrictedPaymentCountries"),
         )
 
     def get_subscription(self, package_name: str, product_id: str) -> SubscriptionProduct:
@@ -3817,7 +4147,7 @@ class PlayStoreClient:
         package_name: str,
         product_id: str,
         subscription: dict[str, Any],
-        regions_version: str = DEFAULT_REGIONS_VERSION,
+        regions_version: str = "",
     ) -> SubscriptionProduct:
         """Create a new subscription product.
 
@@ -3825,7 +4155,8 @@ class PlayStoreClient:
             package_name: App package name.
             product_id: Subscription product ID (query param).
             subscription: Subscription resource body.
-            regions_version: Version of available regions to use for regional prices.
+            regions_version: Version of available regions the prices were made for
+                (default: the current one, from Google).
 
         Returns:
             The created subscription product.
@@ -3840,7 +4171,7 @@ class PlayStoreClient:
                 .create(
                     packageName=package_name,
                     productId=product_id,
-                    regionsVersion_version=regions_version,
+                    regionsVersion_version=self._regions_version(package_name, regions_version),
                     body=subscription,
                 )
             )
@@ -3856,7 +4187,9 @@ class PlayStoreClient:
         product_id: str,
         subscription: dict[str, Any],
         update_mask: str,
-        regions_version: str = DEFAULT_REGIONS_VERSION,
+        regions_version: str = "",
+        *,
+        allow_missing: bool = False,
     ) -> SubscriptionProduct:
         """Partially update an existing subscription product.
 
@@ -3865,7 +4198,9 @@ class PlayStoreClient:
             product_id: Subscription product ID.
             subscription: Partial Subscription resource body.
             update_mask: Comma-separated list of fields to update.
-            regions_version: Version of available regions to use for regional prices.
+            regions_version: Version of available regions the prices were made for
+                (default: the current one, from Google).
+            allow_missing: Create it if it does not exist; update_mask is then ignored.
 
         Returns:
             The patched subscription product.
@@ -3881,7 +4216,8 @@ class PlayStoreClient:
                     packageName=package_name,
                     productId=product_id,
                     updateMask=update_mask,
-                    regionsVersion_version=regions_version,
+                    allowMissing=allow_missing,
+                    regionsVersion_version=self._regions_version(package_name, regions_version),
                     body=subscription,
                 )
             )
@@ -3981,7 +4317,10 @@ class PlayStoreClient:
             result = self._execute(
                 service.monetization()
                 .subscriptions()
-                .batchUpdate(packageName=package_name, body={"requests": requests})
+                .batchUpdate(
+                    packageName=package_name,
+                    body={"requests": self._with_regions_version(package_name, requests)},
+                )
             )
 
             return [
@@ -4167,7 +4506,7 @@ class PlayStoreClient:
                     packageName=package_name,
                     productId=product_id,
                     basePlanId=base_plan_id,
-                    body=request,
+                    body=self._with_regions_version(package_name, [request])[0],
                 )
             )
             return result
@@ -4208,7 +4547,7 @@ class PlayStoreClient:
                 .batchMigratePrices(
                     packageName=package_name,
                     productId=product_id,
-                    body={"requests": requests},
+                    body={"requests": self._with_regions_version(package_name, requests)},
                 )
             )
             return result
@@ -4283,6 +4622,9 @@ class PlayStoreClient:
                 tag["tag"] for tag in offer_data.get("offerTags", []) if tag.get("tag") is not None
             ],
             phases=offer_data.get("phases", []),
+            targeting=offer_data.get("targeting"),
+            regional_configs=offer_data.get("regionalConfigs", []),
+            other_regions_config=offer_data.get("otherRegionsConfig"),
             regions_version=offer_data.get("regionsVersion", {}).get("version"),
         )
 
@@ -4384,7 +4726,7 @@ class PlayStoreClient:
         base_plan_id: str,
         offer_id: str,
         offer: dict[str, Any],
-        regions_version: str = DEFAULT_REGIONS_VERSION,
+        regions_version: str = "",
     ) -> SubscriptionOffer:
         """Create a new subscription offer.
 
@@ -4394,7 +4736,8 @@ class PlayStoreClient:
             base_plan_id: Parent base plan ID.
             offer_id: Subscription offer ID (query param).
             offer: SubscriptionOffer resource body.
-            regions_version: Version of available regions to use for regional prices.
+            regions_version: Version of available regions the prices were made for
+                (default: the current one, from Google).
 
         Returns:
             The created subscription offer.
@@ -4419,7 +4762,7 @@ class PlayStoreClient:
                     productId=product_id,
                     basePlanId=base_plan_id,
                     offerId=offer_id,
-                    regionsVersion_version=regions_version,
+                    regionsVersion_version=self._regions_version(package_name, regions_version),
                     body=offer,
                 )
             )
@@ -4437,7 +4780,9 @@ class PlayStoreClient:
         offer_id: str,
         offer: dict[str, Any],
         update_mask: str,
-        regions_version: str = DEFAULT_REGIONS_VERSION,
+        regions_version: str = "",
+        *,
+        allow_missing: bool = False,
     ) -> SubscriptionOffer:
         """Partially update an existing subscription offer.
 
@@ -4448,7 +4793,9 @@ class PlayStoreClient:
             offer_id: Subscription offer ID.
             offer: Partial SubscriptionOffer resource body.
             update_mask: Comma-separated list of fields to update.
-            regions_version: Version of available regions to use for regional prices.
+            regions_version: Version of available regions the prices were made for
+                (default: the current one, from Google).
+            allow_missing: Create it if it does not exist; update_mask is then ignored.
 
         Returns:
             The patched subscription offer.
@@ -4474,7 +4821,8 @@ class PlayStoreClient:
                     basePlanId=base_plan_id,
                     offerId=offer_id,
                     updateMask=update_mask,
-                    regionsVersion_version=regions_version,
+                    allowMissing=allow_missing,
+                    regionsVersion_version=self._regions_version(package_name, regions_version),
                     body=offer,
                 )
             )
@@ -4723,7 +5071,7 @@ class PlayStoreClient:
                     packageName=package_name,
                     productId=product_id,
                     basePlanId=base_plan_id,
-                    body={"requests": requests},
+                    body={"requests": self._with_regions_version(package_name, requests)},
                 )
             )
             return [
@@ -5049,6 +5397,11 @@ class PlayStoreClient:
             OrderLineItem(
                 product_id=item.get("productId"),
                 product_title=item.get("productTitle"),
+                listing_price=item.get("listingPrice"),
+                total=item.get("total"),
+                tax=item.get("tax"),
+                subscription_details=item.get("subscriptionDetails"),
+                one_time_purchase_details=item.get("oneTimePurchaseDetails"),
             )
             for item in order_data.get("lineItems", [])
         ]
@@ -5060,6 +5413,15 @@ class PlayStoreClient:
             product_ids=[li.product_id for li in line_items if li.product_id],
             purchase_token=order_data.get("purchaseToken"),
             create_time=_parse_rfc3339(order_data.get("createTime")),
+            last_event_time=_parse_rfc3339(order_data.get("lastEventTime")),
+            total=order_data.get("total"),
+            tax=order_data.get("tax"),
+            developer_revenue=order_data.get("developerRevenueInBuyerCurrency"),
+            buyer_country=order_data.get("buyerAddress", {}).get("buyerCountry"),
+            sales_channel=order_data.get("salesChannel"),
+            order_details=order_data.get("orderDetails"),
+            order_history=order_data.get("orderHistory"),
+            points_details=order_data.get("pointsDetails"),
         )
 
     def get_order(self, package_name: str, order_id: str) -> Order:
@@ -5298,7 +5660,14 @@ class PlayStoreClient:
             self._delete_edit(package_name, edit_id)
             raise PlayStoreClientError(self._upload_failure_message("APK", e)) from e
 
-    def upload_bundle(self, package_name: str, bundle_path: str, *, commit: bool = True) -> Bundle:
+    def upload_bundle(
+        self,
+        package_name: str,
+        bundle_path: str,
+        *,
+        commit: bool = True,
+        device_tier_config_id: str = "",
+    ) -> Bundle:
         """Upload an app bundle (.aab) to a new edit, committing it unless asked not to.
 
         Args:
@@ -5309,6 +5678,7 @@ class PlayStoreClient:
                 without publishing a draft or consuming the version code —
                 useful for telling a rejected artifact apart from a failing
                 Play backend without spending version codes on the attempts.
+            device_tier_config_id: Device tier config to build the APKs with, or "LATEST".
 
         Returns:
             The uploaded app bundle with its version code and hashes.
@@ -5329,10 +5699,15 @@ class PlayStoreClient:
                 mimetype=_MIME_TYPE_AAB,
                 resumable=True,
             )
+            arguments: dict[str, Any] = {
+                "packageName": package_name,
+                "editId": edit_id,
+                "media_body": media,
+            }
+            if device_tier_config_id.strip():
+                arguments["deviceTierConfigId"] = device_tier_config_id.strip()
             data = self._execute(
-                service.edits()
-                .bundles()
-                .upload(packageName=package_name, editId=edit_id, media_body=media),
+                service.edits().bundles().upload(**arguments),
                 upload=True,
             )
             self._finish_upload_edit(package_name, edit_id, commit=commit)
@@ -5564,6 +5939,7 @@ class PlayStoreClient:
         language: str,
         image_type: str,
         image_path: str,
+        ai_generated: bool | None = None,
     ) -> AppImage:
         """Upload a store-listing image to a new edit and commit it.
 
@@ -5572,6 +5948,7 @@ class PlayStoreClient:
             language: Language localization code (BCP-47 tag, e.g. "en-US").
             image_type: Image type (e.g. phoneScreenshots, icon, featureGraphic).
             image_path: Local path to the image file (PNG or JPEG).
+            ai_generated: Declare whether AI made the image (None: declare nothing).
 
         Returns:
             The uploaded image with its ID, URL and hashes.
@@ -5590,16 +5967,17 @@ class PlayStoreClient:
             mimetype = "image/png" if image_path.lower().endswith(".png") else "image/jpeg"
             image_path = self._confine_upload_path(image_path)
             media = MediaFileUpload(image_path, mimetype=mimetype, resumable=True)
+            arguments: dict[str, Any] = {
+                "packageName": package_name,
+                "editId": edit_id,
+                "language": language,
+                "imageType": image_type,
+                "media_body": media,
+            }
+            if ai_generated is not None:
+                arguments["aiGeneratedState"] = _AI_GENERATED[ai_generated]
             data = self._execute(
-                service.edits()
-                .images()
-                .upload(
-                    packageName=package_name,
-                    editId=edit_id,
-                    language=language,
-                    imageType=image_type,
-                    media_body=media,
-                ),
+                service.edits().images().upload(**arguments),
                 upload=True,
             )
             self._commit_edit(package_name, edit_id)
@@ -5757,6 +6135,13 @@ class PlayStoreClient:
             create_time=data.get("createTime"),
             current_pre_tax_amount=data.get("currentPreTaxAmount"),
             original_pre_tax_amount=data.get("originalPreTaxAmount"),
+            current_tax_amount=data.get("currentTaxAmount"),
+            original_tax_amount=data.get("originalTaxAmount"),
+            transaction_time=data.get("transactionTime"),
+            one_time_transaction=data.get("oneTimeTransaction"),
+            recurring_transaction=data.get("recurringTransaction"),
+            transaction_program_code=data.get("transactionProgramCode"),
+            external_offer_details=data.get("externalOfferDetails"),
             test_purchase="testPurchase" in data,
         )
 
@@ -6003,6 +6388,8 @@ class PlayStoreClient:
             access_state=data.get("accessState"),
             expiration_time=data.get("expirationTime"),
             developer_account_permissions=data.get("developerAccountPermissions", []),
+            grants=data.get("grants", []),
+            partial=data.get("partial", False),
         )
 
     @staticmethod
@@ -6287,6 +6674,10 @@ class PlayStoreClient:
             status=data.get("recoveryStatus") or data.get("status"),
             targeting=data.get("targeting"),
             create_time=data.get("createTime"),
+            deploy_time=data.get("deployTime"),
+            cancel_time=data.get("cancelTime"),
+            last_update_time=data.get("lastUpdateTime"),
+            remote_in_app_update_data=data.get("remoteInAppUpdateData"),
         )
 
     def list_app_recoveries(self, package_name: str, version_code: int) -> list[AppRecovery]:
@@ -7279,7 +7670,7 @@ class PlayStoreClient:
         if unknown:
             raise PlayStoreClientError(
                 f"Not fields of an InAppProduct: {', '.join(unknown)[:200]}. The results of "
-                "list_in_app_products are shortened and would lose prices and translations; "
+                "other tools use different field names and would lose prices and translations; "
                 'start from play_api_get(method="inappproducts.get")'
             )
         self._logger.info(
@@ -7313,8 +7704,23 @@ class PlayStoreClient:
         subscription_id: str,
         token: str,
         developer_payload: str | None = None,
+        obfuscated_account_id: str | None = None,
+        obfuscated_profile_id: str | None = None,
     ) -> None:
         """Acknowledge a subscription purchase."""
+        account = {
+            key: value
+            for key, value in (
+                ("obfuscatedAccountId", obfuscated_account_id),
+                ("obfuscatedProfileId", obfuscated_profile_id),
+            )
+            if value
+        }
+        body: dict[str, Any] = {}
+        if developer_payload:
+            body["developerPayload"] = developer_payload
+        if account:
+            body["externalAccountIds"] = account
         _validate_package_name(package_name)
         _require_text(subscription_id=subscription_id, purchase_token=token)
         self._logger.info("Acknowledging subscription purchase", package_name=package_name)
@@ -7327,7 +7733,7 @@ class PlayStoreClient:
                     packageName=package_name,
                     subscriptionId=subscription_id,
                     token=token,
-                    body={"developerPayload": developer_payload} if developer_payload else {},
+                    body=body,
                 )
             )
 

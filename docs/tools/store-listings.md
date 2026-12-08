@@ -107,6 +107,7 @@ Upload a store-listing image (PNG or JPEG) and commit the edit. **Write.** Disab
 | `language` | string | Yes | Language localization code |
 | `image_type` | string | Yes | Image type (see above) |
 | `image_path` | string | Yes | Local path to the image file (PNG or JPEG) |
+| `ai_generated` | bool | No | Your declaration whether AI made the image (default: none) |
 
 ```python
 upload_image(

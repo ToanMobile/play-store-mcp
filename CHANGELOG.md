@@ -24,6 +24,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `PLAY_STORE_MCP_ALLOW_WRITES=1` or `--allow-writes`. `PLAY_STORE_MCP_READ_ONLY`
 > and `--read-only` still win, and a value such as `enabled` now counts as on.
 
+> **Breaking — some results changed.** `get_subscription_status` no longer has
+> `cancel_reason` and `payment_state`, and subscriptions no longer have `status`. They were
+> always null. `list_voided_purchases` now includes subscription orders. A draft release
+> has `rollout_percentage` 0, not 100.
+
+### Fixed (fork) — Play tools hid data or sent the wrong thing
+- `update_rollout` to 100% failed when the track still had the previous full release,
+  because Google refuses two completed releases. The new release now replaces it.
+- `get_subscription_status` had no state, and no order ID since Google moved that field. It
+  now returns both, with the `etag` that `defer_subscription_purchase` needs, the price, all
+  items and the reason for a cancellation.
+- `regions_version` defaulted to `2022/02`, while Play is at `2026/01`. The current version
+  is now read from Google, also for batch updates and price migrations that have none.
+- `list_voided_purchases` left out subscriptions.
+- `promote_release` reset the in-app update priority to 0 and dropped the release name.
+- `patch_one_time_product` was described as creating products but could not.
+- Subscriptions, offers, one-time products, in-app products, orders, purchases, releases,
+  users, external transactions and recovery actions now come with all their fields: for
+  example translations, offer targeting and regions, order totals and tax. A test compares
+  them with Google's schema. Names, email and postal addresses of buyers stay out.
+
+### Added (fork) — options of the Play API
+- `deploy_app`, `deploy_app_multilang` and `promote_release`: `release_name`,
+  `in_app_update_priority`, `draft`, `countries`. `update_rollout`: `all_countries`.
+- `PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW` for apps whose last update was rejected.
+- `allow_missing` for the three catalog patches and `update_in_app_product`.
+- `list_voided_purchases`: a period and partial refunds. `revoke_subscription_purchase`: one
+  item of a purchase. `defer_subscription_purchase`: `validate_only`.
+- Device tier config for bundle uploads, the AI declaration for images, automatic prices for
+  new and patched in-app products, and account IDs when acknowledging a subscription.
+
 ### Added (fork) — AdMob
 - `admob_list_accounts`, `admob_list_resources` and `admob_report` read ad revenue,
   inventory and mediation setup.

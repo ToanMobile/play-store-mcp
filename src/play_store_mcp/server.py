@@ -45,13 +45,14 @@ from play_store_mcp.admob_client import AdmobClient
 from play_store_mcp.analytics_client import AnalyticsDataClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
-    DEFAULT_REGIONS_VERSION,
     PlayStoreClient,
     PlayStoreClientError,
+    ReleaseOptions,
     _require_text,
     _validate_language,
     _validate_package_name,
     changes_in_review_behavior,
+    not_sent_for_review_allowed,
 )
 from play_store_mcp.crashlytics_client import CrashlyticsClient
 from play_store_mcp.default_package import (
@@ -68,6 +69,7 @@ from play_store_mcp.reporting_client import (
     ReportingClient,
     _parse_reporting_rows,
 )
+from play_store_mcp.review_notice import ReviewNoticeMiddleware
 from play_store_mcp.text_safety import UNTRUSTED_CONTENT_NOTE, clean_json
 
 # Configure structured logging to stderr (stdout is reserved for MCP JSON-RPC)
@@ -548,6 +550,7 @@ mcp = FastMCP(
     transforms=[DefaultPackageTransform(), *_build_transforms()],
 )
 mcp.add_middleware(failure_log.FailureLogMiddleware())
+mcp.add_middleware(ReviewNoticeMiddleware())
 
 
 # =============================================================================
@@ -580,6 +583,7 @@ def server_config() -> str:
             "failure_log_enabled": failure_log.enabled(),
             "public_store_enabled": public_store.enabled(),
             "changes_in_review": changes_in_review_behavior() or "Google default (cancel review)",
+            "not_sent_for_review_allowed": not_sent_for_review_allowed(),
         }
     )
 
@@ -760,6 +764,11 @@ def deploy_app(
     release_notes_language: str = "en-US",
     rollout_percentage: float = 100.0,
     validate_only: bool = False,
+    release_name: str = "",
+    in_app_update_priority: int | None = None,
+    draft: bool = False,
+    countries: list[str] | None = None,
+    device_tier_config_id: str = "",
 ) -> dict[str, Any]:
     """Deploy an APK or AAB file to a Play Store track.
 
@@ -773,6 +782,14 @@ def deploy_app(
         rollout_percentage: Rollout percentage (0-100). Default 100 for full rollout.
         validate_only: Have Google check the release and then discard it. Nothing is
             published. A file is still uploaded for the check.
+        release_name: Name shown in the Play Console only (default: the version name)
+        in_app_update_priority: 0 to 5, for the app's in-app update code (default: 0).
+            The Console cannot set it, and it cannot change after the rollout starts
+        draft: Create the release without publishing it. Publish it later with
+            update_rollout or in the Play Console
+        countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
+        device_tier_config_id: Device tier config to build a bundle's APKs with: an ID
+            from list_device_tier_configs, or "LATEST"
 
     Returns:
         Deployment result with success status and details
@@ -782,6 +799,14 @@ def deploy_app(
     if err := _validate_deploy_file(file_path):
         return {"error": err}
     if err := _validate_rollout(rollout_percentage):
+        return {"error": err}
+    options = ReleaseOptions(
+        name=release_name,
+        in_app_update_priority=in_app_update_priority,
+        draft=draft,
+        countries=tuple(countries or ()),
+    )
+    if err := options.problem(track, rollout_percentage):
         return {"error": err}
 
     client = get_client_from_context()
@@ -794,6 +819,8 @@ def deploy_app(
         release_notes_language=release_notes_language,
         rollout_percentage=rollout_percentage,
         validate_only=validate_only,
+        options=options,
+        device_tier_config_id=device_tier_config_id,
     )
 
     return result.model_dump()
@@ -807,6 +834,11 @@ def deploy_app_multilang(
     release_notes: dict[str, str],
     rollout_percentage: float = 100.0,
     validate_only: bool = False,
+    release_name: str = "",
+    in_app_update_priority: int | None = None,
+    draft: bool = False,
+    countries: list[str] | None = None,
+    device_tier_config_id: str = "",
 ) -> dict[str, Any]:
     """Deploy an APK or AAB file with multi-language release notes.
 
@@ -819,6 +851,14 @@ def deploy_app_multilang(
         rollout_percentage: Rollout percentage (0-100). Default 100 for full rollout.
         validate_only: Have Google check the release and then discard it. Nothing is
             published. A file is still uploaded for the check.
+        release_name: Name shown in the Play Console only (default: the version name)
+        in_app_update_priority: 0 to 5, for the app's in-app update code (default: 0).
+            The Console cannot set it, and it cannot change after the rollout starts
+        draft: Create the release without publishing it. Publish it later with
+            update_rollout or in the Play Console
+        countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
+        device_tier_config_id: Device tier config to build a bundle's APKs with: an ID
+            from list_device_tier_configs, or "LATEST"
 
     Returns:
         Deployment result with success status and details
@@ -828,6 +868,14 @@ def deploy_app_multilang(
     if err := _validate_deploy_file(file_path):
         return {"error": err}
     if err := _validate_rollout(rollout_percentage):
+        return {"error": err}
+    options = ReleaseOptions(
+        name=release_name,
+        in_app_update_priority=in_app_update_priority,
+        draft=draft,
+        countries=tuple(countries or ()),
+    )
+    if err := options.problem(track, rollout_percentage):
         return {"error": err}
 
     client = get_client_from_context()
@@ -839,6 +887,8 @@ def deploy_app_multilang(
         release_notes=release_notes,
         rollout_percentage=rollout_percentage,
         validate_only=validate_only,
+        options=options,
+        device_tier_config_id=device_tier_config_id,
     )
 
     return result.model_dump()
@@ -852,6 +902,10 @@ def promote_release(
     version_code: int,
     rollout_percentage: float = 100.0,
     validate_only: bool = False,
+    release_name: str = "",
+    in_app_update_priority: int | None = None,
+    draft: bool = False,
+    countries: list[str] | None = None,
 ) -> dict[str, Any]:
     """Promote a release from one track to another.
 
@@ -862,6 +916,12 @@ def promote_release(
         version_code: Version code to promote
         rollout_percentage: Rollout percentage for target track (0-100)
         validate_only: Have Google check the change and then discard it. Nothing is published.
+        release_name: Name shown in the Play Console only (default: that of the source release)
+        in_app_update_priority: 0 to 5, for the app's in-app update code (default: the same).
+            The Console cannot set it, and it cannot change after the rollout starts
+        draft: Create the release without publishing it. Publish it later with
+            update_rollout or in the Play Console
+        countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
 
     Returns:
         Promotion result with success status and details
@@ -869,6 +929,14 @@ def promote_release(
     if blocked := _read_only_block("promote_release"):
         return blocked
     if err := _validate_rollout(rollout_percentage):
+        return {"error": err}
+    options = ReleaseOptions(
+        name=release_name,
+        in_app_update_priority=in_app_update_priority,
+        draft=draft,
+        countries=tuple(countries or ()),
+    )
+    if err := options.problem(to_track, rollout_percentage):
         return {"error": err}
 
     client = get_client_from_context()
@@ -880,6 +948,7 @@ def promote_release(
         version_code=version_code,
         rollout_percentage=rollout_percentage,
         validate_only=validate_only,
+        options=options,
     )
 
     return result.model_dump()
@@ -1050,11 +1119,12 @@ def update_rollout(
     version_code: int,
     rollout_percentage: float,
     validate_only: bool = False,
+    all_countries: bool = False,
 ) -> dict[str, Any]:
     """Update the rollout percentage for a staged release.
 
     Use this to increase or decrease the percentage of users receiving an update.
-    Set to 100 to complete the rollout.
+    Set to 100 to complete the rollout. This also publishes a draft release.
 
     Args:
         package_name: App package name
@@ -1062,6 +1132,8 @@ def update_rollout(
         version_code: Version code of the staged release
         rollout_percentage: New rollout percentage (0-100)
         validate_only: Have Google check the change and then discard it. Nothing is published.
+        all_countries: Remove the release's limit to certain countries. Needed to complete
+            a release that has one
 
     Returns:
         Result with success status and details
@@ -1079,6 +1151,7 @@ def update_rollout(
         version_code=version_code,
         rollout_percentage=rollout_percentage,
         validate_only=validate_only,
+        all_countries=all_countries,
     )
 
     return result.model_dump()
@@ -1971,6 +2044,7 @@ def _summarize_regional_prices(base_plan: dict[str, Any]) -> dict[str, Any]:
 def list_subscriptions(
     package_name: str,
     include_regional_prices: bool = False,
+    include_listings: bool = False,
 ) -> list[dict[str, Any]]:
     """List all subscription products for an app.
 
@@ -1978,12 +2052,15 @@ def list_subscriptions(
     regional prices, so even a few subscriptions exceed a tool result's size
     limit. Each base plan reports ``regionalConfigCount`` instead. Use
     get_subscription for one product's prices, or include_regional_prices=True
-    for all of them. (Ported from lusky3/play-store-mcp #190, MIT.)
+    for all of them. Translations are left out in the same way, with
+    ``listing_languages`` in their place. (Ported from lusky3/play-store-mcp #190, MIT.)
 
     Args:
         package_name: App package name
         include_regional_prices: Include each base plan's full ``regionalConfigs``
             price table (default: False)
+        include_listings: Include the title, description and benefits in every
+            language (default: False)
 
     Returns:
         List of subscription products with their base plans
@@ -1994,6 +2071,11 @@ def list_subscriptions(
     if not include_regional_prices:
         for sub in subscriptions:
             sub["base_plans"] = [_summarize_regional_prices(bp) for bp in sub["base_plans"]]
+    if not include_listings:
+        for sub in subscriptions:
+            sub["listing_languages"] = sorted(
+                listing.get("languageCode", "") for listing in sub.pop("listings")
+            )
     return subscriptions
 
 
@@ -2011,7 +2093,9 @@ def get_subscription_status(
         purchase_token: The purchase token from the client app
 
     Returns:
-        Subscription purchase status including expiry and renewal info
+        State (active, grace period, on hold, canceled, expired...), expiry, renewal,
+        price, latest order, every line item, and the etag for
+        defer_subscription_purchase. state_context says why and when it was canceled
     """
     client = get_client_from_context()
 
@@ -2021,19 +2105,36 @@ def get_subscription_status(
         token=purchase_token,
     )
 
-    return status.model_dump()
+    result = status.model_dump()
+    canceled = status.state_context.get("canceledStateContext", {})
+    survey = canceled.get("userInitiatedCancellation", {}).get("cancelSurveyResult", {})
+    if survey.get("reasonUserInput"):
+        result["untrusted_content_note"] = UNTRUSTED_CONTENT_NOTE
+    return result
 
 
 @mcp.tool(annotations=_READ_TOOL)
 def list_voided_purchases(
     package_name: str,
     max_results: int = 100,
+    include_subscriptions: bool = True,
+    start_time: str = "",
+    end_time: str = "",
+    include_partial_refunds: bool = False,
 ) -> list[dict[str, Any]]:
-    """List voided purchases (refunds, chargebacks).
+    """List voided purchases (refunds, chargebacks, cancellations) of the last 30 days.
+
+    Tell orders apart by order_id: the renewals of one subscription share its
+    purchase_token.
 
     Args:
         package_name: App package name
         max_results: Maximum number of results (default: 100)
+        include_subscriptions: Also list voided subscription orders (default: True)
+        start_time: Date or RFC3339 time, at most 30 days ago. A date is a day in UTC
+        end_time: Date (inclusive) or RFC3339 time (default: now)
+        include_partial_refunds: Also list refunds of a part of a multi-quantity
+            purchase, with voided_quantity
 
     Returns:
         List of voided purchases with reason and timing
@@ -2043,6 +2144,10 @@ def list_voided_purchases(
     voided = client.list_voided_purchases(
         package_name=package_name,
         max_results=max_results,
+        include_subscriptions=include_subscriptions,
+        start_time=start_time,
+        end_time=end_time,
+        include_partial_refunds=include_partial_refunds,
     )
 
     return [v.model_dump() for v in voided]
@@ -2201,6 +2306,7 @@ def defer_subscription_purchase(
     purchase_token: str,
     defer_duration: str,
     etag: str,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
     """Defer a subscription purchase's next renewal.
 
@@ -2208,7 +2314,8 @@ def defer_subscription_purchase(
         package_name: App package name
         purchase_token: The purchase token from the client app
         defer_duration: Duration to defer, e.g. "604800s" for 7 days
-        etag: Current etag of the subscription purchase
+        etag: Current etag of the subscription purchase, from get_subscription_status
+        validate_only: Return the new expiry without deferring anything
 
     Returns:
         Result with success status and new expiry details
@@ -2222,6 +2329,7 @@ def defer_subscription_purchase(
         token=purchase_token,
         defer_duration=defer_duration,
         etag=etag,
+        validate_only=validate_only,
     )
 
     return result.model_dump()
@@ -2232,27 +2340,31 @@ def revoke_subscription_purchase(
     package_name: str,
     purchase_token: str,
     refund_type: str = "full",
+    product_id: str = "",
 ) -> dict[str, Any]:
     """Revoke (refund) a subscription purchase.
 
     Args:
         package_name: App package name
         purchase_token: The purchase token from the client app
-        refund_type: "full" or "prorated" (default: full)
+        refund_type: "full" (default) or "prorated" for every item of the purchase, or
+            "item" to refund and revoke one item of a subscription with add-ons
+        product_id: The item, required with "item" and refused otherwise
 
     Returns:
         Result with success status and details
     """
     if blocked := _read_only_block("revoke_subscription_purchase"):
         return blocked
-    if refund_type not in ("full", "prorated"):
-        return {"error": "refund_type must be 'full' or 'prorated'"}
+    if refund_type not in ("full", "prorated", "item"):
+        return {"error": "refund_type must be 'full', 'prorated' or 'item'"}
     client = get_client_from_context()
 
     result = client.revoke_subscription_purchase(
         package_name=package_name,
         token=purchase_token,
         refund_type=refund_type,
+        product_id=product_id,
     )
 
     return result.model_dump()
@@ -2288,11 +2400,19 @@ def get_product_purchase_v2(
 
 
 @mcp.tool(annotations=_READ_TOOL)
-def list_in_app_products(package_name: str) -> list[dict[str, Any]]:
-    """List all in-app products for an app.
+def list_in_app_products(package_name: str, include_details: bool = False) -> list[dict[str, Any]]:
+    """List all in-app products for an app (Google's old catalog).
+
+    If Google answers "Please migrate to the new publishing API", the products are
+    in list_one_time_products.
+
+    Regional prices and translations are left out by default, because a product can
+    have about 170 and 80 of them. price_regions and listing_languages name what
+    there is; get_in_app_product has it for one product.
 
     Args:
         package_name: App package name
+        include_details: Include every regional price and translation
 
     Returns:
         List of in-app products with SKU, title, description, and pricing
@@ -2300,7 +2420,16 @@ def list_in_app_products(package_name: str) -> list[dict[str, Any]]:
     client = get_client_from_context()
 
     products = client.list_in_app_products(package_name)
-    return [product.model_dump() for product in products]
+    if include_details:
+        return [product.model_dump() for product in products]
+    return [
+        {
+            **product.model_dump(exclude={"prices", "listings"}),
+            "price_regions": sorted(product.prices),
+            "listing_languages": sorted(product.listings),
+        }
+        for product in products
+    ]
 
 
 @mcp.tool(annotations=_READ_TOOL)
@@ -2327,6 +2456,7 @@ def get_in_app_product(
 def create_in_app_product(
     package_name: str,
     product: dict[str, Any],
+    auto_convert_missing_prices: bool = False,
 ) -> dict[str, Any]:
     """Create a new in-app product in the catalog.
 
@@ -2336,6 +2466,7 @@ def create_in_app_product(
         package_name: App package name
         product: In-app product resource body (e.g. sku, purchaseType, defaultPrice,
             listings, status, defaultLanguage)
+        auto_convert_missing_prices: Fill missing regional prices from the default price
 
     Returns:
         The created in-app product
@@ -2344,7 +2475,11 @@ def create_in_app_product(
         return blocked
     client = get_client_from_context()
 
-    result = client.create_in_app_product(package_name=package_name, product=product)
+    result = client.create_in_app_product(
+        package_name=package_name,
+        product=product,
+        auto_convert_missing_prices=auto_convert_missing_prices,
+    )
     return result.model_dump()
 
 
@@ -2354,8 +2489,12 @@ def update_in_app_product(
     sku: str,
     product: dict[str, Any],
     auto_convert_missing_prices: bool = False,
+    allow_missing: bool = False,
 ) -> dict[str, Any]:
-    """Update (replace) an existing in-app product.
+    """Update (replace) an in-app product.
+
+    Whatever the product lacks, such as a regional price or a translation, is lost.
+    Start from play_api_get(method="inappproducts.get"), which has the API's names.
 
     Disabled in read-only mode.
 
@@ -2365,6 +2504,7 @@ def update_in_app_product(
         product: In-app product resource body
         auto_convert_missing_prices: Auto-convert prices for regions without a
             specified price based on the default price (default: False)
+        allow_missing: Create the product if it does not exist
 
     Returns:
         The updated in-app product
@@ -2378,6 +2518,7 @@ def update_in_app_product(
         sku=sku,
         product=product,
         auto_convert_missing_prices=auto_convert_missing_prices,
+        allow_missing=allow_missing,
     )
     return result.model_dump()
 
@@ -2387,6 +2528,7 @@ def patch_in_app_product(
     package_name: str,
     sku: str,
     product: dict[str, Any],
+    auto_convert_missing_prices: bool = False,
 ) -> dict[str, Any]:
     """Partially update an existing in-app product.
 
@@ -2396,6 +2538,7 @@ def patch_in_app_product(
         package_name: App package name
         sku: Product SKU identifier
         product: Partial in-app product resource body with fields to change
+        auto_convert_missing_prices: Fill missing regional prices from the default price
 
     Returns:
         The patched in-app product
@@ -2404,7 +2547,12 @@ def patch_in_app_product(
         return blocked
     client = get_client_from_context()
 
-    result = client.patch_in_app_product(package_name=package_name, sku=sku, product=product)
+    result = client.patch_in_app_product(
+        package_name=package_name,
+        sku=sku,
+        product=product,
+        auto_convert_missing_prices=auto_convert_missing_prices,
+    )
     return result.model_dump()
 
 
@@ -2547,9 +2695,13 @@ def patch_one_time_product(
     product_id: str,
     product: dict[str, Any],
     update_mask: str,
-    regions_version: str = DEFAULT_REGIONS_VERSION,
+    regions_version: str = "",
+    allow_missing: bool = False,
 ) -> dict[str, Any]:
-    """Create or update a one-time product (patch is create-or-update).
+    """Update a one-time product, or with allow_missing create it.
+
+    A list in update_mask, such as listings, is replaced as a whole: send every
+    language, starting from get_one_time_product.
 
     Disabled in read-only mode.
 
@@ -2558,7 +2710,10 @@ def patch_one_time_product(
         product_id: One-time product ID
         product: Partial OneTimeProduct resource body with fields to change
         update_mask: Comma-separated list of fields to update
-        regions_version: Version of available regions for regional prices (default: "2022/02")
+        regions_version: Version of Play's region list that the prices were made for, e.g.
+            2026/01. Default: the current one. Pass an older one if Google refuses
+            older prices or currencies
+        allow_missing: Create it if it does not exist; update_mask is then ignored
 
     Returns:
         The patched one-time product
@@ -2573,6 +2728,7 @@ def patch_one_time_product(
         product=product,
         update_mask=update_mask,
         regions_version=regions_version,
+        allow_missing=allow_missing,
     )
     return result.model_dump()
 
@@ -2613,7 +2769,7 @@ def batch_update_one_time_products(
     Args:
         package_name: App package name
         requests: List of UpdateOneTimeProductRequest bodies (each with oneTimeProduct,
-            updateMask, and optional regionsVersion / allowMissing)
+            updateMask, and optional regionsVersion (default: the current one) / allowMissing)
 
     Returns:
         List of updated one-time products, or an error object in read-only mode
@@ -3005,7 +3161,7 @@ def create_subscription(
     package_name: str,
     product_id: str,
     subscription: dict[str, Any],
-    regions_version: str = DEFAULT_REGIONS_VERSION,
+    regions_version: str = "",
 ) -> dict[str, Any]:
     """Create a new subscription product in the catalog.
 
@@ -3015,7 +3171,9 @@ def create_subscription(
         package_name: App package name
         product_id: Subscription product ID
         subscription: Subscription resource body (e.g. basePlans, listings)
-        regions_version: Version of available regions for regional prices (default: "2022/02")
+        regions_version: Version of Play's region list that the prices were made for, e.g.
+            2026/01. Default: the current one. Pass an older one if Google refuses
+            older prices or currencies
 
     Returns:
         The created subscription product
@@ -3039,9 +3197,13 @@ def patch_subscription(
     product_id: str,
     subscription: dict[str, Any],
     update_mask: str,
-    regions_version: str = DEFAULT_REGIONS_VERSION,
+    regions_version: str = "",
+    allow_missing: bool = False,
 ) -> dict[str, Any]:
-    """Partially update an existing subscription product.
+    """Update the fields in update_mask of a subscription product.
+
+    A list, such as listings or basePlans, is replaced as a whole: send every
+    entry, starting from get_subscription.
 
     Disabled in read-only mode.
 
@@ -3050,7 +3212,10 @@ def patch_subscription(
         product_id: Subscription product ID
         subscription: Partial Subscription resource body with fields to change
         update_mask: Comma-separated list of fields to update
-        regions_version: Version of available regions for regional prices (default: "2022/02")
+        regions_version: Version of Play's region list that the prices were made for, e.g.
+            2026/01. Default: the current one. Pass an older one if Google refuses
+            older prices or currencies
+        allow_missing: Create it if it does not exist; update_mask is then ignored
 
     Returns:
         The patched subscription product
@@ -3065,6 +3230,7 @@ def patch_subscription(
         subscription=subscription,
         update_mask=update_mask,
         regions_version=regions_version,
+        allow_missing=allow_missing,
     )
     return result.model_dump()
 
@@ -3127,7 +3293,7 @@ def batch_update_subscriptions(
     Args:
         package_name: App package name
         requests: List of UpdateSubscriptionRequest bodies (each with subscription,
-            updateMask, and optional regionsVersion)
+            updateMask, and optional regionsVersion (default: the current one))
 
     Returns:
         List of updated subscription products, or an error object in read-only mode
@@ -3251,8 +3417,8 @@ def migrate_base_plan_prices(
         package_name: App package name
         product_id: Parent subscription product ID
         base_plan_id: Base plan ID whose prices to migrate
-        request: MigrateBasePlanPricesRequest body (e.g. regionalPriceMigrations,
-            regionsVersion)
+        request: MigrateBasePlanPricesRequest body (regionalPriceMigrations, and optional
+            regionsVersion, by default the current one)
 
     Returns:
         The MigrateBasePlanPricesResponse (raw dict), or an error object in read-only mode
@@ -3397,7 +3563,7 @@ def create_subscription_offer(
     base_plan_id: str,
     offer_id: str,
     offer: dict[str, Any],
-    regions_version: str = DEFAULT_REGIONS_VERSION,
+    regions_version: str = "",
 ) -> dict[str, Any]:
     """Create a new subscription offer.
 
@@ -3409,7 +3575,9 @@ def create_subscription_offer(
         base_plan_id: Parent base plan ID
         offer_id: Subscription offer ID
         offer: SubscriptionOffer resource body (e.g. phases, regionalConfigs, targeting)
-        regions_version: Version of available regions for regional prices (default: "2022/02")
+        regions_version: Version of Play's region list that the prices were made for, e.g.
+            2026/01. Default: the current one. Pass an older one if Google refuses
+            older prices or currencies
 
     Returns:
         The created subscription offer
@@ -3437,9 +3605,13 @@ def patch_subscription_offer(
     offer_id: str,
     offer: dict[str, Any],
     update_mask: str,
-    regions_version: str = DEFAULT_REGIONS_VERSION,
+    regions_version: str = "",
+    allow_missing: bool = False,
 ) -> dict[str, Any]:
-    """Partially update an existing subscription offer.
+    """Update the fields in update_mask of a subscription offer.
+
+    A list, such as phases or regionalConfigs, is replaced as a whole: send every
+    entry, starting from get_subscription_offer.
 
     Disabled in read-only mode.
 
@@ -3450,7 +3622,10 @@ def patch_subscription_offer(
         offer_id: Subscription offer ID
         offer: Partial SubscriptionOffer resource body with fields to change
         update_mask: Comma-separated list of fields to update
-        regions_version: Version of available regions for regional prices (default: "2022/02")
+        regions_version: Version of Play's region list that the prices were made for, e.g.
+            2026/01. Default: the current one. Pass an older one if Google refuses
+            older prices or currencies
+        allow_missing: Create it if it does not exist; update_mask is then ignored
 
     Returns:
         The patched subscription offer
@@ -3467,6 +3642,7 @@ def patch_subscription_offer(
         offer=offer,
         update_mask=update_mask,
         regions_version=regions_version,
+        allow_missing=allow_missing,
     )
     return result.model_dump()
 
@@ -3616,7 +3792,7 @@ def batch_update_subscription_offers(
         product_id: Parent subscription product ID
         base_plan_id: Parent base plan ID ('-' wildcard allowed)
         requests: List of UpdateSubscriptionOfferRequest bodies (each with
-            subscriptionOffer, updateMask, and optional regionsVersion)
+            subscriptionOffer, updateMask, and optional regionsVersion (default: the current one))
 
     Returns:
         List of updated subscription offers, or an error object in read-only mode
@@ -4748,7 +4924,12 @@ def upload_apk(package_name: str, apk_path: str, commit: bool = True) -> dict[st
 
 
 @mcp.tool(annotations=_WRITE_TOOL)
-def upload_bundle(package_name: str, bundle_path: str, commit: bool = True) -> dict[str, Any]:
+def upload_bundle(
+    package_name: str,
+    bundle_path: str,
+    commit: bool = True,
+    device_tier_config_id: str = "",
+) -> dict[str, Any]:
     """Upload an Android App Bundle (.aab) to a new edit, committing it unless commit=False.
 
     Disabled in read-only mode.
@@ -4760,6 +4941,8 @@ def upload_bundle(package_name: str, bundle_path: str, commit: bool = True) -> d
             validate the bundle and then discard the edit, leaving no draft on
             the Console and no version code consumed — use this to tell a
             rejected artifact apart from a failing Play backend
+        device_tier_config_id: Device tier config to build the APKs with: an ID from
+            list_device_tier_configs, or "LATEST"
 
     Returns:
         The uploaded app bundle with its version code, sha1/sha256 hashes, and
@@ -4769,7 +4952,12 @@ def upload_bundle(package_name: str, bundle_path: str, commit: bool = True) -> d
         return blocked
     client = get_client_from_context()
 
-    bundle = client.upload_bundle(package_name=package_name, bundle_path=bundle_path, commit=commit)
+    bundle = client.upload_bundle(
+        package_name=package_name,
+        bundle_path=bundle_path,
+        commit=commit,
+        device_tier_config_id=device_tier_config_id,
+    )
     return _upload_result(bundle.model_dump(), commit=commit)
 
 
@@ -4866,7 +5054,11 @@ def list_images(package_name: str, language: str, image_type: str) -> list[dict[
 
 @mcp.tool(annotations=_WRITE_TOOL)
 def upload_image(
-    package_name: str, language: str, image_type: str, image_path: str
+    package_name: str,
+    language: str,
+    image_type: str,
+    image_path: str,
+    ai_generated: bool | None = None,
 ) -> dict[str, Any]:
     """Upload a store-listing image (PNG or JPEG) to a new edit and commit it.
 
@@ -4879,6 +5071,8 @@ def upload_image(
             tenInchScreenshots, tvScreenshots, wearScreenshots, icon, featureGraphic,
             tvBanner
         image_path: Local path to the image file (PNG or JPEG)
+        ai_generated: The developer's declaration whether AI made the image. Leave it out
+            unless the user said so
 
     Returns:
         The uploaded image with its ID, serving URL and sha1/sha256 hashes
@@ -4892,6 +5086,7 @@ def upload_image(
         language=language,
         image_type=image_type,
         image_path=image_path,
+        ai_generated=ai_generated,
     )
     return image.model_dump()
 
@@ -5085,7 +5280,7 @@ def batch_update_in_app_products(
     Each product replaces the stored one: whatever it lacks, such as a regional
     price or a translation, is lost. So start from the complete products of
     play_api_get(method="inappproducts.list"), not from list_in_app_products, which
-    shortens them. For subscriptions use batch_update_subscriptions.
+    shortens them and uses other field names. For subscriptions use batch_update_subscriptions.
 
     Args:
         package_name: App package name
@@ -5117,6 +5312,8 @@ def acknowledge_subscription_purchase(
     subscription_id: str,
     purchase_token: str,
     developer_payload: str | None = None,
+    obfuscated_account_id: str | None = None,
+    obfuscated_profile_id: str | None = None,
 ) -> dict[str, Any]:
     """Acknowledge a subscription purchase.
 
@@ -5128,6 +5325,9 @@ def acknowledge_subscription_purchase(
         subscription_id: Product ID of the purchased subscription
         purchase_token: Purchase token from the app
         developer_payload: Text to attach to the purchase
+        obfuscated_account_id: Your app's account ID of the buyer in obfuscated form, never
+            an email address or other personal data. For purchases made outside the app
+        obfuscated_profile_id: The same for a profile within the account
     """
     if blocked := _read_only_block("acknowledge_subscription_purchase"):
         return blocked
@@ -5135,7 +5335,12 @@ def acknowledge_subscription_purchase(
     def _acknowledge() -> dict[str, Any]:
         client = get_client_from_context()
         client.acknowledge_subscription_purchase(
-            package_name, subscription_id, purchase_token, developer_payload
+            package_name,
+            subscription_id,
+            purchase_token,
+            developer_payload,
+            obfuscated_account_id,
+            obfuscated_profile_id,
         )
         return {"success": True, "package_name": package_name, "subscription_id": subscription_id}
 

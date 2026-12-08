@@ -340,6 +340,8 @@ Add to `.kiro/settings/mcp.json`:
 
 `deploy_app`, `deploy_app_multilang`, `promote_release` and `update_rollout` take
 `validate_only=true`: Google checks the release, then it is discarded and nothing is published.
+The first three also take a release name, the in-app update priority, `draft` and `countries`
+(see [publishing](docs/tools/publishing.md#release-options)).
 
 ### Store Listings Tools
 
@@ -372,7 +374,7 @@ Add to `.kiro/settings/mcp.json`:
 | `convert_region_prices` | Convert one price into Play's local price for every region (calculation only) |
 | `get_subscription_status` | Check subscription purchase status |
 | `acknowledge_subscription_purchase` | Acknowledge a subscription purchase |
-| `list_voided_purchases` | List voided purchases |
+| `list_voided_purchases` | Voided purchases and subscription orders of the last 30 days |
 
 ### In-App Products Tools
 
@@ -611,6 +613,7 @@ connections. Requests that bring their own credentials cannot use these tools.
 | `PLAY_STORE_MCP_DEFAULT_PACKAGE` | App used when a **read** tool is called without `package_name`. Write tools always need it, and requests with their own credentials never use the default | No |
 | `PLAY_STORE_MCP_PUBLIC_STORE` | `1` turns on the tools that read [public Play Store pages](#public-play-store-pages-opt-in-read-only) (default: off) | No |
 | `PLAY_STORE_MCP_CHANGES_IN_REVIEW` | What a commit does when the app has changes in review: `cancel` cancels that review and submits everything (Google's default), `error` refuses the commit. An unknown value counts as `error` | No |
+| `PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW` | `1` saves changes that Google will not send for review by itself, which happens after a rejection. You then send them in the Play Console; the result says so. Otherwise such changes fail | No (default: off) |
 | `PLAY_STORE_MCP_FAILURE_LOG` | Set to `1` to append failed tool calls to a JSON-lines file. Arguments named like secrets (tokens, credentials, keys) are redacted; other arguments are written | No (default: off) |
 | `PLAY_STORE_MCP_FAILURE_LOG_PATH` | Path of that file; it is rotated at 5 MB | No (default: `~/.local/state/play-store-mcp/tool-failures.jsonl`) |
 | `CODE_MODE` | Set to `0` to opt out of the code-mode transform and use the classic tool list | No (default: on) |

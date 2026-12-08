@@ -35,9 +35,15 @@ class Release(BaseModel):
     status: str = Field(..., description="Release status")
     version_codes: list[int] = Field(default_factory=list, description="Version codes in release")
     version_name: str | None = Field(None, description="Version name")
-    rollout_percentage: float = Field(100.0, description="Rollout percentage (0-100)")
+    rollout_percentage: float = Field(
+        100.0, description="Rollout percentage (0-100); 0 for a draft"
+    )
     release_notes: dict[str, str] = Field(
         default_factory=dict, description="Release notes by language"
+    )
+    in_app_update_priority: int = Field(0, description="In-app update priority (0-5)")
+    country_targeting: dict[str, Any] | None = Field(
+        None, description="Countries a staged release is limited to (None: no limit)"
     )
 
 
@@ -87,6 +93,7 @@ class AppDetails(BaseModel):
     developer_name: str | None = Field(None, description="Developer name")
     developer_email: str | None = Field(None, description="Developer email")
     developer_website: str | None = Field(None, description="Developer website")
+    developer_phone: str | None = Field(None, description="Developer phone number")
 
 
 class Review(BaseModel):
@@ -129,26 +136,64 @@ class SubscriptionProduct(BaseModel):
 
     product_id: str = Field(..., description="Subscription product ID")
     package_name: str = Field(..., description=_DESC_PACKAGE_NAME)
-    status: str | None = Field(None, description="Subscription status")
     base_plans: list[dict[str, Any]] = Field(
-        default_factory=list, description="Base plan definitions"
+        default_factory=list, description="Base plan definitions, each with its state"
+    )
+    listings: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Title, description and benefits per language; a patch replaces the whole list",
+    )
+    tax_and_compliance_settings: dict[str, Any] | None = Field(
+        None, description="Tax and legal compliance settings"
+    )
+    restricted_payment_countries: dict[str, Any] | None = Field(
+        None, description="Restricted payment countries configuration"
     )
 
 
 class SubscriptionPurchase(BaseModel):
-    """Subscription purchase status."""
+    """Subscription purchase status (purchases.subscriptionsv2).
+
+    Order, expiry, renewal and price are those of the line item for
+    ``subscription_id``; ``line_items`` has every item of the purchase.
+    """
 
     package_name: str = Field(..., description=_DESC_PACKAGE_NAME)
     subscription_id: str = Field(..., description="Subscription product ID")
     purchase_token: str = Field(..., description=_DESC_PURCHASE_TOKEN)
-    order_id: str | None = Field(None, description=_DESC_ORDER_ID)
+    subscription_state: str | None = Field(
+        None,
+        description=(
+            "SUBSCRIPTION_STATE_PENDING, _ACTIVE, _PAUSED, _IN_GRACE_PERIOD, _ON_HOLD, "
+            "_CANCELED (access until expiry_time), _EXPIRED or _PENDING_PURCHASE_CANCELED"
+        ),
+    )
+    acknowledgement_state: str | None = Field(None, description="Acknowledgement state (enum)")
+    order_id: str | None = Field(None, description="Latest successful order ID")
     start_time: datetime | None = Field(None, description="Subscription start time")
     expiry_time: datetime | None = Field(None, description="Subscription expiry time")
     auto_renewing: bool = Field(False, description="Whether auto-renewing")
-    cancel_reason: int | None = Field(None, description="Cancellation reason code")
-    payment_state: int | None = Field(None, description="Payment state code")
-    price_currency: str | None = Field(None, description="Price currency code")
-    price_amount_micros: int | None = Field(None, description="Price amount in micros")
+    price_currency: str | None = Field(None, description="Currency of the recurring price")
+    price_amount_micros: int | None = Field(None, description="Recurring price in micros")
+    region_code: str | None = Field(None, description="Billing region code")
+    etag: str | None = Field(None, description="Needed by defer_subscription_purchase")
+    linked_purchase_token: str | None = Field(
+        None, description="Token of the purchase this one replaced (upgrade or re-signup)"
+    )
+    test_purchase: bool = Field(False, description="Whether this is a test purchase")
+    line_items: list[dict[str, Any]] = Field(
+        default_factory=list, description="Every item: product, offer, plan, price change, expiry"
+    )
+    state_context: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Details of a canceled, paused, on-hold or grace-period state",
+    )
+    external_account_identifiers: dict[str, Any] | None = Field(
+        None, description="Account and profile IDs the app attached to the purchase"
+    )
+    out_of_app_purchase_context: dict[str, Any] | None = Field(
+        None, description="The expired purchase behind a re-subscription made in the Play Store"
+    )
 
 
 class VoidedPurchase(BaseModel):
@@ -160,6 +205,10 @@ class VoidedPurchase(BaseModel):
     voided_time: datetime | None = Field(None, description="Time of voiding")
     voided_reason: int | None = Field(None, description="Reason for voiding")
     voided_source: int | None = Field(None, description="Source of voiding")
+    purchase_time: datetime | None = Field(None, description="Time of the purchase")
+    voided_quantity: int | None = Field(
+        None, description="Refunded quantity of a partial refund (multi-quantity purchases)"
+    )
 
 
 class InAppProduct(BaseModel):
@@ -173,6 +222,13 @@ class InAppProduct(BaseModel):
     title: str | None = Field(None, description="Product title")
     description: str | None = Field(None, description="Product description")
     default_price: dict[str, Any] | None = Field(None, description="Default price information")
+    prices: dict[str, Any] = Field(default_factory=dict, description="Price per region code")
+    listings: dict[str, Any] = Field(
+        default_factory=dict, description="Title and description per language"
+    )
+    tax_and_compliance_settings: dict[str, Any] | None = Field(
+        None, description="Tax and legal compliance settings"
+    )
 
 
 class InAppProductActionResult(OperationResult):
@@ -213,6 +269,15 @@ class OrderLineItem(BaseModel):
 
     product_id: str | None = Field(None, description="Purchased product ID or in-app SKU")
     product_title: str | None = Field(None, description="Developer-specified product name")
+    listing_price: dict[str, Any] | None = Field(None, description="Price listed on Play (Money)")
+    total: dict[str, Any] | None = Field(None, description="Amount paid for the item (Money)")
+    tax: dict[str, Any] | None = Field(None, description="Tax paid for the item (Money)")
+    subscription_details: dict[str, Any] | None = Field(
+        None, description="Base plan, offer and service period of a subscription item"
+    )
+    one_time_purchase_details: dict[str, Any] | None = Field(
+        None, description="Quantity, offer and rental details of a one-time item"
+    )
 
 
 class Order(BaseModel):
@@ -237,6 +302,21 @@ class Order(BaseModel):
     )
     purchase_token: str | None = Field(None, description=_DESC_PURCHASE_TOKEN)
     create_time: datetime | None = Field(None, description="Time the order was created")
+    last_event_time: datetime | None = Field(None, description="Time of the last order event")
+    total: dict[str, Any] | None = Field(None, description="Amount the customer paid (Money)")
+    tax: dict[str, Any] | None = Field(None, description="Tax included in the total (Money)")
+    developer_revenue: dict[str, Any] | None = Field(
+        None, description="Your revenue after refunds, taxes and fees, in the buyer's currency"
+    )
+    buyer_country: str | None = Field(None, description="Buyer's country code")
+    sales_channel: str | None = Field(None, description="Where the order was made (enum)")
+    order_details: dict[str, Any] | None = Field(
+        None, description="Order data at creation, such as whether tax is included"
+    )
+    order_history: dict[str, Any] | None = Field(
+        None, description="Processed, cancellation and refund events"
+    )
+    points_details: dict[str, Any] | None = Field(None, description="Play points used")
 
 
 class ExpansionFile(BaseModel):
@@ -334,6 +414,13 @@ class ProductPurchase(BaseModel):
     quantity: int | None = Field(None, description="Quantity purchased")
     region_code: str | None = Field(None, description="Billing region code")
     developer_payload: str | None = Field(None, description="Developer-supplied payload")
+    refundable_quantity: int | None = Field(None, description="Quantity not refunded yet")
+    obfuscated_external_account_id: str | None = Field(
+        None, description="Obfuscated external account ID"
+    )
+    obfuscated_external_profile_id: str | None = Field(
+        None, description="Obfuscated external profile ID"
+    )
 
 
 class ProductPurchaseActionResult(OperationResult):
@@ -393,6 +480,15 @@ class SubscriptionOffer(BaseModel):
     phases: list[dict[str, Any]] = Field(
         default_factory=list, description="Offer phase definitions"
     )
+    targeting: dict[str, Any] | None = Field(
+        None, description="Who gets the offer (None: the app decides)"
+    )
+    regional_configs: list[dict[str, Any]] = Field(
+        default_factory=list, description="Availability for new subscribers per region"
+    )
+    other_regions_config: dict[str, Any] | None = Field(
+        None, description="Availability in regions Play adds later"
+    )
     regions_version: str | None = Field(None, description="Regions catalog version")
 
 
@@ -413,6 +509,10 @@ class OneTimeProduct(BaseModel):
     restricted_payment_countries: dict[str, Any] | None = Field(
         None, description="Restricted payment countries configuration"
     )
+    tax_and_compliance_settings: dict[str, Any] | None = Field(
+        None, description="Tax and legal compliance settings"
+    )
+    regions_version: str | None = Field(None, description="Regions catalog version")
 
 
 class OneTimeProductActionResult(OperationResult):
@@ -433,6 +533,15 @@ class OneTimeProductOffer(BaseModel):
     offer_id: str = Field(..., description="One-time product offer ID")
     state: str | None = Field(None, description="Offer state (e.g. DRAFT, ACTIVE, INACTIVE)")
     offer_tags: list[str] = Field(default_factory=list, description="Offer tag strings")
+    discounted_offer: dict[str, Any] | None = Field(
+        None, description="Start, end and redemption limit of a discount"
+    )
+    pre_order_offer: dict[str, Any] | None = Field(
+        None, description="Start, end and release time of a pre-order"
+    )
+    regional_pricing_and_availability_configs: list[dict[str, Any]] = Field(
+        default_factory=list, description="Discount and availability per region"
+    )
     regions_version: str | None = Field(None, description="Regions catalog version")
 
 
@@ -442,6 +551,7 @@ class ProductPurchaseV2(BaseModel):
     package_name: str = Field(..., description=_DESC_PACKAGE_NAME)
     purchase_token: str = Field(..., description=_DESC_PURCHASE_TOKEN)
     order_id: str | None = Field(None, description=_DESC_ORDER_ID)
+    purchase_state: str | None = Field(None, description="PURCHASED, CANCELLED or PENDING")
     acknowledgement_state: str | None = Field(None, description="Acknowledgement state (enum)")
     purchase_completion_time: str | None = Field(
         None, description="Purchase completion time (RFC3339)"
@@ -471,6 +581,19 @@ class ExternalTransaction(BaseModel):
     )
     original_pre_tax_amount: dict[str, Any] | None = Field(
         None, description="Original transaction amount before tax (Price)"
+    )
+    current_tax_amount: dict[str, Any] | None = Field(None, description="Current tax (Price)")
+    original_tax_amount: dict[str, Any] | None = Field(None, description="Original tax (Price)")
+    transaction_time: str | None = Field(None, description="Time of the transaction (RFC3339)")
+    one_time_transaction: dict[str, Any] | None = Field(
+        None, description="Set for a one-time transaction"
+    )
+    recurring_transaction: dict[str, Any] | None = Field(
+        None, description="Set for a transaction of a recurring series"
+    )
+    transaction_program_code: int | None = Field(None, description="Transaction program code")
+    external_offer_details: dict[str, Any] | None = Field(
+        None, description="Details of an external offer"
     )
     test_purchase: bool = Field(False, description="Whether this is a test purchase")
 
@@ -505,6 +628,12 @@ class User(BaseModel):
     developer_account_permissions: list[str] = Field(
         default_factory=list, description="Account-wide permissions granted to the user"
     )
+    grants: list[dict[str, Any]] = Field(
+        default_factory=list, description="Permissions per app (packageName, appLevelPermissions)"
+    )
+    partial: bool = Field(
+        False, description="True if there are more permissions than Google shows here"
+    )
 
 
 class Grant(BaseModel):
@@ -538,6 +667,12 @@ class AppRecovery(BaseModel):
         None, description="Targeting criteria for the recovery action"
     )
     create_time: str | None = Field(None, description="Time the recovery action was created")
+    deploy_time: str | None = Field(None, description="Time the recovery action was deployed")
+    cancel_time: str | None = Field(None, description="Time the recovery action was canceled")
+    last_update_time: str | None = Field(None, description="Time of the last change")
+    remote_in_app_update_data: dict[str, Any] | None = Field(
+        None, description="Progress of a remote in-app update, per version"
+    )
 
 
 class AppRecoveryResult(OperationResult):

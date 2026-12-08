@@ -84,7 +84,9 @@ def test_create_in_app_product_success():
     assert result.title == "Premium Upgrade"
     assert result.description == "Unlock premium features"
     assert result.default_price == {"priceMicros": "990000", "currency": "USD"}
-    _iap(service).insert.assert_called_once_with(packageName="com.example.app", body=body)
+    _iap(service).insert.assert_called_once_with(
+        packageName="com.example.app", autoConvertMissingPrices=False, body=body
+    )
 
 
 def test_create_in_app_product_http_error():
@@ -114,6 +116,7 @@ def test_update_in_app_product_success_defaults():
         packageName="com.example.app",
         sku="premium_upgrade",
         autoConvertMissingPrices=False,
+        allowMissing=False,
         body=body,
     )
 
@@ -132,6 +135,7 @@ def test_update_in_app_product_auto_convert_true():
         packageName="com.example.app",
         sku="premium_upgrade",
         autoConvertMissingPrices=True,
+        allowMissing=False,
         body=body,
     )
 
@@ -160,7 +164,10 @@ def test_patch_in_app_product_success():
 
     assert result.sku == "premium_upgrade"
     _iap(service).patch.assert_called_once_with(
-        packageName="com.example.app", sku="premium_upgrade", body=body
+        packageName="com.example.app",
+        sku="premium_upgrade",
+        autoConvertMissingPrices=False,
+        body=body,
     )
 
 
@@ -316,7 +323,9 @@ def test_tool_create_in_app_product(monkeypatch):
     result = server.create_in_app_product("com.example.app", body)
 
     assert result["sku"] == "premium_upgrade"
-    mc.create_in_app_product.assert_called_once_with(package_name="com.example.app", product=body)
+    mc.create_in_app_product.assert_called_once_with(
+        package_name="com.example.app", product=body, auto_convert_missing_prices=False
+    )
 
 
 def test_tool_update_in_app_product(monkeypatch):
@@ -338,6 +347,7 @@ def test_tool_update_in_app_product(monkeypatch):
         sku="premium_upgrade",
         product=body,
         auto_convert_missing_prices=True,
+        allow_missing=False,
     )
 
 
@@ -354,7 +364,10 @@ def test_tool_patch_in_app_product(monkeypatch):
 
     assert result["sku"] == "premium_upgrade"
     mc.patch_in_app_product.assert_called_once_with(
-        package_name="com.example.app", sku="premium_upgrade", product=body
+        package_name="com.example.app",
+        sku="premium_upgrade",
+        product=body,
+        auto_convert_missing_prices=False,
     )
 
 

@@ -265,6 +265,10 @@ def test_tool_list_app_recoveries(monkeypatch):
             "status": "RECOVERY_STATUS_DRAFT",
             "targeting": None,
             "create_time": None,
+            "deploy_time": None,
+            "cancel_time": None,
+            "last_update_time": None,
+            "remote_in_app_update_data": None,
         }
     ]
     mc.list_app_recoveries.assert_called_once_with("com.example.app", 8)

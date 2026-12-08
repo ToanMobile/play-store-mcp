@@ -429,6 +429,7 @@ def test_tool_upload_image(monkeypatch):
         language="en-US",
         image_type="icon",
         image_path="/data/assets/icon.png",
+        ai_generated=None,
     )
 
 

@@ -306,7 +306,11 @@ def test_tool_defer_subscription(monkeypatch):
 
     assert result["success"] is True
     mc.defer_subscription_purchase.assert_called_once_with(
-        package_name="com.example.app", token="tok", defer_duration="604800s", etag="etag"
+        package_name="com.example.app",
+        token="tok",
+        defer_duration="604800s",
+        etag="etag",
+        validate_only=False,
     )
 
 
@@ -326,7 +330,7 @@ def test_tool_revoke_subscription(monkeypatch):
 
     assert result["success"] is True
     mc.revoke_subscription_purchase.assert_called_once_with(
-        package_name="com.example.app", token="tok", refund_type="prorated"
+        package_name="com.example.app", token="tok", refund_type="prorated", product_id=""
     )
 
 

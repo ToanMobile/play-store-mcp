@@ -12,7 +12,9 @@ List all subscription products for an app.
 |---|---|---|---|
 | `package_name` | string | Yes | App package name |
 
-Each subscription includes: `product_id`, `status`, `base_plans`
+Each subscription includes: `product_id`, `base_plans` (each with its `state`),
+`listing_languages`, `tax_and_compliance_settings`. Use `include_listings=True` and
+`include_regional_prices=True`, or `get_subscription`, for every translation and price.
 
 ```python
 list_subscriptions("com.example.myapp")
@@ -30,7 +32,11 @@ Check the status of a specific subscription purchase.
 | `subscription_id` | string | Yes | Subscription product ID |
 | `purchase_token` | string | Yes | Purchase token from the client app |
 
-Returns: `order_id`, `start_time`, `expiry_time`, `auto_renewing`, `cancel_reason`, `payment_state`, `price_currency`, `price_amount_micros`
+Returns: `subscription_state` (active, grace period, on hold, paused, canceled, expired…),
+`acknowledgement_state`, `order_id`, `start_time`, `expiry_time`, `auto_renewing`,
+`price_currency`, `price_amount_micros`, `region_code`, `etag`, `linked_purchase_token`,
+`test_purchase`, `line_items`, `state_context` (why and when it was canceled, paused or put
+on hold), `external_account_identifiers`, `out_of_app_purchase_context`.
 
 ```python
 get_subscription_status(
@@ -44,14 +50,20 @@ get_subscription_status(
 
 ## list_voided_purchases
 
-List voided purchases (refunds, chargebacks).
+List voided purchases (refunds, chargebacks, cancellations) of the last 30 days.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `package_name` | string | Yes | — | App package name |
 | `max_results` | int | No | `100` | Maximum results to return |
+| `include_subscriptions` | bool | No | `true` | Also list voided subscription orders |
+| `start_time` | string | No | 30 days ago | Date (UTC) or RFC3339 time, at most 30 days ago |
+| `end_time` | string | No | now | Date (inclusive) or RFC3339 time |
+| `include_partial_refunds` | bool | No | `false` | Also list refunds of a part of a multi-quantity purchase |
 
-Each voided purchase includes: `purchase_token`, `order_id`, `voided_time`, `voided_reason`, `voided_source`
+Each voided purchase includes: `purchase_token`, `order_id`, `purchase_time`, `voided_time`,
+`voided_reason`, `voided_source`, `voided_quantity`. Tell orders apart by `order_id`: the
+renewals of one subscription share its token.
 
 ```python
 list_voided_purchases("com.example.myapp", max_results=50)
@@ -69,8 +81,13 @@ your catalog. All tools here except `get_subscription` and
 The `subscription` parameter is a
 [Subscription](https://developers.google.com/android-publisher/api-ref/rest/v3/monetization.subscriptions)
 resource body — for example `basePlans` and `listings`. Write operations take a
-`regions_version` (default `"2022/02"`) identifying the version of available
-regions used for regional prices.
+`regions_version`: the version of Play's region list that the prices were made
+for. By default the server asks Google for the current one. Pass an older one if
+Google refuses older prices or currencies. Batch updates and price migrations
+fill it in where a request has no `regionsVersion`.
+
+A patch replaces a list such as `listings` as a whole. Start from
+`get_subscription`, which returns every language, and send all of them.
 
 ### get_subscription
 
@@ -94,7 +111,7 @@ Create a new subscription product. **Write.** Disabled in [read-only mode](../co
 | `package_name` | string | Yes | — | App package name |
 | `product_id` | string | Yes | — | Subscription product ID |
 | `subscription` | object | Yes | — | Subscription resource body |
-| `regions_version` | string | No | `"2022/02"` | Version of available regions for regional prices |
+| `regions_version` | string | No | current | Version of Play's region list that the prices were made for, e.g. `2026/01` |
 
 ```python
 create_subscription(
@@ -122,7 +139,8 @@ Partially update an existing subscription product. **Write.** Disabled in [read-
 | `product_id` | string | Yes | — | Subscription product ID |
 | `subscription` | object | Yes | — | Partial Subscription body with only the fields to change |
 | `update_mask` | string | Yes | — | Comma-separated list of fields to update |
-| `regions_version` | string | No | `"2022/02"` | Version of available regions for regional prices |
+| `regions_version` | string | No | current | Version of Play's region list that the prices were made for, e.g. `2026/01` |
+| `allow_missing` | boolean | No | `false` | Create it if it does not exist; `update_mask` is then ignored |
 
 ```python
 patch_subscription(
@@ -179,7 +197,7 @@ batch_update_subscriptions(
                 "listings": [{"languageCode": "en-US", "title": "Premium Monthly"}],
             },
             "updateMask": "listings",
-            "regionsVersion": {"version": "2022/02"},
+            "regionsVersion": {"version": "2026/01"},
         }
     ],
 )
@@ -263,7 +281,7 @@ migrate_base_plan_prices(
         "regionalPriceMigrations": [
             {"regionCode": "US", "oldestAllowedPriceVersionTime": "2023-01-01T00:00:00Z"}
         ],
-        "regionsVersion": {"version": "2022/02"},
+        "regionsVersion": {"version": "2026/01"},
     },
 )
 ```
@@ -288,7 +306,7 @@ batch_migrate_base_plan_prices(
         {
             "basePlanId": "monthly",
             "regionalPriceMigrations": [],
-            "regionsVersion": {"version": "2022/02"},
+            "regionsVersion": {"version": "2026/01"},
         }
     ],
 )
@@ -331,10 +349,9 @@ tools here are writes and are disabled in
 The `offer` parameter is a
 [SubscriptionOffer](https://developers.google.com/android-publisher/api-ref/rest/v3/monetization.subscriptions.basePlans.offers)
 resource body — for example `phases`, `regionalConfigs`, `offerTags`, and
-`targeting`. Create/patch operations take a `regions_version` (default
-`"2022/02"`) identifying the version of available regions used for regional
-prices. Offer-returning tools include: `offer_id`, `base_plan_id`, `state`,
-`offer_tags`, `phases`, `regions_version`.
+`targeting`. Create/patch operations take a `regions_version`, by default the
+current one. Offer-returning tools include: `offer_id`, `base_plan_id`, `state`,
+`offer_tags`, `phases`, `targeting`, `regional_configs`, `other_regions_config`.
 
 ### get_subscription_offer
 
@@ -376,7 +393,7 @@ Create a new subscription offer. **Write.** Disabled in [read-only mode](../conf
 | `base_plan_id` | string | Yes | — | Parent base plan ID |
 | `offer_id` | string | Yes | — | Subscription offer ID |
 | `offer` | object | Yes | — | SubscriptionOffer resource body |
-| `regions_version` | string | No | `"2022/02"` | Version of available regions for regional prices |
+| `regions_version` | string | No | current | Version of Play's region list that the prices were made for, e.g. `2026/01` |
 
 ```python
 create_subscription_offer(
@@ -390,10 +407,11 @@ create_subscription_offer(
                 "duration": "P1M",
                 "recurrenceCount": 1,
                 "regionalConfigs": [
-                    {"regionCode": "US", "price": {"priceMicros": "0", "currency": "USD"}}
+                    {"regionCode": "US", "relativeDiscount": 0.5}
                 ],
             }
         ],
+        "regionalConfigs": [{"regionCode": "US", "newSubscriberAvailability": True}],
         "offerTags": [{"tag": "intro"}],
     },
 )
@@ -411,7 +429,8 @@ Partially update an existing subscription offer. **Write.** Disabled in [read-on
 | `offer_id` | string | Yes | — | Subscription offer ID |
 | `offer` | object | Yes | — | Partial SubscriptionOffer body with only the fields to change |
 | `update_mask` | string | Yes | — | Comma-separated list of fields to update |
-| `regions_version` | string | No | `"2022/02"` | Version of available regions for regional prices |
+| `regions_version` | string | No | current | Version of Play's region list that the prices were made for, e.g. `2026/01` |
+| `allow_missing` | boolean | No | `false` | Create it if it does not exist; `update_mask` is then ignored |
 
 ```python
 patch_subscription_offer(
@@ -515,7 +534,7 @@ batch_update_subscription_offers(
                 "offerTags": [{"tag": "promo"}],
             },
             "updateMask": "offerTags",
-            "regionsVersion": {"version": "2022/02"},
+            "regionsVersion": {"version": "2026/01"},
         }
     ],
 )
@@ -548,13 +567,16 @@ batch_update_subscription_offer_states(
 
 ## list_in_app_products
 
-List all in-app products (managed products) for an app.
+List all in-app products (managed products) for an app. This is Google's old catalog: if
+Google answers "Please migrate to the new publishing API", use `list_one_time_products`.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `package_name` | string | Yes | App package name |
+| `include_details` | bool | No | Include every regional price and translation (default: false) |
 
-Each product includes: `sku`, `product_type`, `status`, `title`, `description`, `default_price`
+Each product includes: `sku`, `product_type`, `status`, `title`, `description`,
+`default_price`, `price_regions`, `listing_languages`
 
 ```python
 list_in_app_products("com.example.myapp")
@@ -648,6 +670,7 @@ Create a new in-app product. **Write.**
 |---|---|---|---|
 | `package_name` | string | Yes | App package name |
 | `product` | object | Yes | InAppProduct resource body |
+| `auto_convert_missing_prices` | boolean | No | Fill missing regional prices from the default price (default: false) |
 
 ```python
 create_in_app_product(
@@ -673,6 +696,7 @@ Update (replace) an existing in-app product. **Write.**
 | `sku` | string | Yes | — | Product SKU identifier |
 | `product` | object | Yes | — | InAppProduct resource body |
 | `auto_convert_missing_prices` | boolean | No | `false` | Auto-convert prices for regions without a specified price from the default price |
+| `allow_missing` | boolean | No | `false` | Create the product if it does not exist |
 
 ```python
 update_in_app_product(
@@ -692,6 +716,7 @@ Partially update an existing in-app product. **Write.**
 | `package_name` | string | Yes | App package name |
 | `sku` | string | Yes | Product SKU identifier |
 | `product` | object | Yes | Partial InAppProduct body with only the fields to change |
+| `auto_convert_missing_prices` | boolean | No | Fill missing regional prices from the default price (default: false) |
 
 ```python
 patch_in_app_product("com.example.myapp", sku="premium_upgrade", product={"status": "inactive"})
@@ -751,10 +776,10 @@ here are writes and are disabled in
 The `product` parameter is a
 [OneTimeProduct](https://developers.google.com/android-publisher/api-ref/rest/v3/monetization.onetimeproducts)
 resource body — for example `listings`, `purchaseOptions`, `offerTags`, and
-`restrictedPaymentCountries`. Write operations take a `regions_version` (default
-`"2022/02"`) identifying the version of available regions used for regional
-prices. One-time-product-returning tools include: `product_id`, `package_name`,
-`listings`, `purchase_options`, `offer_tags`, and `restricted_payment_countries`.
+`restrictedPaymentCountries`. Write operations take a `regions_version`, by
+default the current one. One-time-product-returning tools include: `product_id`,
+`package_name`, `listings`, `purchase_options`, `offer_tags`,
+`restricted_payment_countries`, `tax_and_compliance_settings`, and `regions_version`.
 
 ### get_one_time_product
 
@@ -796,8 +821,8 @@ batch_get_one_time_products("com.example.myapp", product_ids=["coins_pack", "gem
 
 ### patch_one_time_product
 
-Create or update a one-time product — for one-time products, `patch` is
-create-or-update. **Write.** Disabled in [read-only mode](../configuration.md#read-only-mode).
+Update a one-time product, or create it with `allow_missing=True`. A list such as
+`listings` is replaced as a whole. **Write.** Disabled in [read-only mode](../configuration.md#read-only-mode).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -805,7 +830,8 @@ create-or-update. **Write.** Disabled in [read-only mode](../configuration.md#re
 | `product_id` | string | Yes | — | One-time product ID |
 | `product` | object | Yes | — | Partial OneTimeProduct body with the fields to change |
 | `update_mask` | string | Yes | — | Comma-separated list of fields to update |
-| `regions_version` | string | No | `"2022/02"` | Version of available regions for regional prices |
+| `regions_version` | string | No | current | Version of Play's region list that the prices were made for, e.g. `2026/01` |
+| `allow_missing` | boolean | No | `false` | Create it if it does not exist; `update_mask` is then ignored |
 
 ```python
 patch_one_time_product(
@@ -849,7 +875,7 @@ batch_update_one_time_products(
                 "listings": [{"languageCode": "en-US", "title": "Coins Pack"}],
             },
             "updateMask": "listings",
-            "regionsVersion": {"version": "2022/02"},
+            "regionsVersion": {"version": "2026/01"},
         }
     ],
 )
@@ -1132,7 +1158,8 @@ Defer a subscription's next renewal. **Write.**
 | `package_name` | string | Yes | App package name |
 | `purchase_token` | string | Yes | Purchase token |
 | `defer_duration` | string | Yes | Duration, e.g. `604800s` (7 days) |
-| `etag` | string | Yes | Current etag of the subscription purchase |
+| `etag` | string | Yes | Current `etag` from `get_subscription_status` |
+| `validate_only` | boolean | No | Return the new expiry without deferring anything (default: false) |
 
 ### revoke_subscription_purchase
 
@@ -1142,7 +1169,8 @@ Revoke (refund) a subscription. **Write / money.**
 |---|---|---|---|
 | `package_name` | string | Yes | App package name |
 | `purchase_token` | string | Yes | Purchase token |
-| `refund_type` | string | No | `full` (default) or `prorated` |
+| `refund_type` | string | No | `full` (default) or `prorated` for every item of the purchase, or `item` for one item of a subscription with add-ons |
+| `product_id` | string | With `item` | The item to refund and revoke |
 
 ## External Transactions
 
@@ -1778,6 +1806,7 @@ Upload an Android App Bundle (`.aab`) to a new edit and commit it, unless
 | `package_name` | string | Yes | — | App package name |
 | `bundle_path` | string | Yes | — | Local path to the app bundle (`.aab`) file |
 | `commit` | boolean | No | `True` | Commit the edit on success. `False` discards the edit after Play validates the bundle: no draft, no version code consumed |
+| `device_tier_config_id` | string | No | none | Device tier config to build the APKs with: an ID, or `LATEST` |
 
 Returns the uploaded bundle with its `version_code`, `sha1`/`sha256`, and
 `committed`.

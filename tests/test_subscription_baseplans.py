@@ -28,6 +28,8 @@ def _make_http_error(reason: str = "boom") -> HttpError:
 def _client(service: MagicMock) -> PlayStoreClient:
     client = PlayStoreClient(credentials_json={"type": "service_account"})
     client._service = service
+    prices = service.monetization.return_value.convertRegionPrices.return_value
+    prices.execute.return_value = {"regionVersion": {"version": "2026/01"}}
     return client
 
 

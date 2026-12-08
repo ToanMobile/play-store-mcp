@@ -28,6 +28,8 @@ def _make_http_error(reason: str = "boom") -> HttpError:
 def _client(service: MagicMock) -> PlayStoreClient:
     client = PlayStoreClient(credentials_json={"type": "service_account"})
     client._service = service
+    prices = service.monetization.return_value.convertRegionPrices.return_value
+    prices.execute.return_value = {"regionVersion": {"version": "2026/01"}}
     return client
 
 
@@ -186,7 +188,7 @@ def test_create_subscription_offer_success_defaults():
         productId="premium_monthly",
         basePlanId="monthly",
         offerId="intro",
-        regionsVersion_version="2022/02",
+        regionsVersion_version="2026/01",
         body=body,
     )
 
@@ -249,7 +251,8 @@ def test_patch_subscription_offer_success():
         basePlanId="monthly",
         offerId="intro",
         updateMask="phases",
-        regionsVersion_version="2022/02",
+        allowMissing=False,
+        regionsVersion_version="2026/01",
         body=body,
     )
 
@@ -276,6 +279,7 @@ def test_patch_subscription_offer_custom_regions_version():
         basePlanId="monthly",
         offerId="intro",
         updateMask="phases",
+        allowMissing=False,
         regionsVersion_version="2023/06",
         body=body,
     )
@@ -478,7 +482,7 @@ def test_batch_update_subscription_offers_success():
         packageName="com.example.app",
         productId="premium_monthly",
         basePlanId="monthly",
-        body={"requests": requests},
+        body={"requests": [{**requests[0], "regionsVersion": {"version": "2026/01"}}]},
     )
 
 
@@ -620,7 +624,7 @@ def test_tool_create_subscription_offer(monkeypatch):
         base_plan_id="monthly",
         offer_id="intro",
         offer=body,
-        regions_version="2022/02",
+        regions_version="",
     )
 
 
@@ -643,7 +647,8 @@ def test_tool_patch_subscription_offer(monkeypatch):
         offer_id="intro",
         offer=body,
         update_mask="phases",
-        regions_version="2022/02",
+        regions_version="",
+        allow_missing=False,
     )
 
 

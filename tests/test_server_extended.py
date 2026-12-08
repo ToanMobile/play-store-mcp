@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import play_store_mcp.client as client_module
-from play_store_mcp.client import PlayStoreClient, PlayStoreClientError
+from play_store_mcp.client import PlayStoreClient, PlayStoreClientError, ReleaseOptions
 from play_store_mcp.models import (
     AppDetails,
     BatchDeploymentResult,
@@ -185,6 +185,8 @@ class TestDeployAppTool:
             release_notes_language="en-US",
             rollout_percentage=100.0,
             validate_only=False,
+            options=ReleaseOptions(),
+            device_tier_config_id="",
         )
         assert result["success"] is True
         assert result["version_code"] == 100
@@ -214,6 +216,8 @@ class TestDeployAppTool:
             release_notes=notes,
             rollout_percentage=100.0,
             validate_only=False,
+            options=ReleaseOptions(),
+            device_tier_config_id="",
         )
         assert result["success"] is True
 
@@ -240,6 +244,7 @@ class TestPromoteReleaseTool:
             version_code=100,
             rollout_percentage=100.0,
             validate_only=False,
+            options=ReleaseOptions(),
         )
         assert result["success"] is True
 
@@ -314,6 +319,7 @@ class TestUpdateRolloutTool:
             version_code=100,
             rollout_percentage=50.0,
             validate_only=False,
+            all_countries=False,
         )
         assert result["success"] is True
 
@@ -480,6 +486,10 @@ class TestSubscriptionTools:
         mock_client.list_voided_purchases.assert_called_once_with(
             package_name="com.example.app",
             max_results=100,
+            include_subscriptions=True,
+            start_time="",
+            end_time="",
+            include_partial_refunds=False,
         )
         assert len(result) == 1
 

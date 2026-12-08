@@ -76,6 +76,8 @@ def _make_http_error(reason: str = "boom") -> HttpError:
 def _client(service: MagicMock) -> PlayStoreClient:
     client = PlayStoreClient(credentials_json={"type": "service_account"})
     client._service = service
+    prices = service.monetization.return_value.convertRegionPrices.return_value
+    prices.execute.return_value = {"regionVersion": {"version": "2026/01"}}
     return client
 
 
@@ -242,7 +244,8 @@ def test_patch_one_time_product_success():
         packageName="com.example.app",
         productId="coins_pack",
         updateMask="listings",
-        regionsVersion_version="2022/02",
+        allowMissing=False,
+        regionsVersion_version="2026/01",
         body=body,
     )
 
@@ -265,6 +268,7 @@ def test_patch_one_time_product_custom_regions_version():
         packageName="com.example.app",
         productId="coins_pack",
         updateMask="offerTags",
+        allowMissing=False,
         regionsVersion_version="2023/06",
         body=body,
     )
@@ -334,7 +338,8 @@ def test_batch_update_one_time_products_success():
 
     assert [p.product_id for p in result] == ["coins_pack"]
     _otp(service).batchUpdate.assert_called_once_with(
-        packageName="com.example.app", body={"requests": requests}
+        packageName="com.example.app",
+        body={"requests": [{**requests[0], "regionsVersion": {"version": "2026/01"}}]},
     )
 
 
@@ -456,7 +461,8 @@ def test_tool_patch_one_time_product(monkeypatch):
         product_id="coins_pack",
         product=body,
         update_mask="listings",
-        regions_version="2022/02",
+        regions_version="",
+        allow_missing=False,
     )
 
 
