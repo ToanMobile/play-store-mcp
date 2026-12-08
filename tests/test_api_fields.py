@@ -813,6 +813,62 @@ async def test_a_device_tier_config_needs_a_bundle(releases, tmp_path, tool, ext
     assert releases.sent == []
 
 
+@pytest.mark.parametrize("percentage", [20, 100])
+@pytest.mark.parametrize("status", ["inProgress", "completed"])
+async def test_releases_that_share_their_highest_code_are_compared(releases, status, percentage):
+    draft = {"versionCodes": ["11", "1000"], "status": "draft"}
+    live = {"versionCodes": ["12", "1000"], "status": status}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, live]}
+    arguments = {"track": "production", "version_code": 11, "rollout_percentage": percentage}
+    result = await _call("update_rollout", **arguments)
+    if (status == "completed") == (percentage == 100):
+        assert "Version 12 is newer" in result["error"]
+    else:
+        assert live in _put(releases)
+
+
+async def test_the_first_draft_of_a_track(releases):
+    releases.answers["GET", PRODUCTION] = _error(404)
+    arguments = {"from_track": "beta", "to_track": "production", "version_code": 7}
+    result = await _call("promote_release", **arguments, draft=True)
+    assert result["success"] is True
+    assert [release["status"] for release in _put(releases)] == ["draft"]
+
+
+async def test_a_draft_of_a_live_version_is_refused(releases):
+    arguments = {"from_track": "beta", "to_track": "production", "version_code": 7}
+    result = await _call("promote_release", **arguments, draft=True)
+    assert "Version 7 is already released on production" in result["error"]
+    assert releases.commits == 0
+
+
+async def test_a_draft_with_the_same_code_does_not_prevent_a_halt(releases):
+    draft = {"versionCodes": ["7", "1007"], "status": "draft"}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, STAGED, OLD]}
+    await _call("halt_release", track="production", version_code=7)
+    assert _put(releases) == [draft, {**STAGED, "status": "halted"}, OLD]
+
+
+async def test_an_unclear_halt_still_names_the_lost_limit(releases):
+    targeting = {"countries": ["VN"], "includeRestOfWorld": True}
+    releases.answers["GET", PRODUCTION] = {"releases": [{**STAGED, "countryTargeting": targeting}]}
+    releases.answers[COMMIT] = [_error(400), _error(503)]
+    result = await _call("halt_release", track="production", version_code=7)
+    assert result["success"] is False
+    assert "limit to VN and the rest of the world" in result["message"]
+    assert "may have been applied" in result["message"]
+
+
+async def test_a_limit_can_include_the_rest_of_the_world(releases):
+    limit = {"countries": ["VN"], "rest_of_world": True}
+    arguments = {"track": "production", "version_code": 7, "rollout_percentage": 20}
+    await _call("update_rollout", **arguments, **limit)
+    expected = {"countries": ["VN"], "includeRestOfWorld": True}
+    assert _put(releases)[0]["countryTargeting"] == expected
+    refused = await _call("update_rollout", **arguments, rest_of_world=True)
+    assert "only goes with countries" in refused["error"]
+
+
 async def test_a_promoted_draft_leaves_the_live_releases_alone(releases):
     draft = {"versionCodes": ["8"], "status": "draft"}
     releases.answers["GET", f"{EDIT}/tracks/beta"] = {"releases": [{**OLD, "versionCodes": ["9"]}]}

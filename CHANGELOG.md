@@ -55,8 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (fork) — options of the Play API
 - `deploy_app`, `deploy_app_multilang` and `promote_release`: `release_name`,
-  `in_app_update_priority`, `draft`, `countries`. `update_rollout`: `countries`,
-  `all_countries`.
+  `in_app_update_priority`, `draft`, `countries`, `rest_of_world`. `update_rollout`:
+  `countries`, `rest_of_world`, `all_countries`.
 - `PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW` for apps whose last update was rejected.
 - `allow_missing` for the three catalog patches and `update_in_app_product`.
 - `list_voided_purchases`: a period and partial refunds. `revoke_subscription_purchase`: one

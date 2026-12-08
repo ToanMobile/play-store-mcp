@@ -768,6 +768,7 @@ def deploy_app(
     in_app_update_priority: int | None = None,
     draft: bool = False,
     countries: list[str] | None = None,
+    rest_of_world: bool = False,
     device_tier_config_id: str = "",
 ) -> dict[str, Any]:
     """Deploy an APK or AAB file to a Play Store track.
@@ -789,6 +790,7 @@ def deploy_app(
             a running staged rollout with get_releases afterwards. Publish the draft later
             with update_rollout or in the Play Console
         countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
+        rest_of_world: With countries, also include Play's "rest of world"
         device_tier_config_id: Device tier config to build a bundle's APKs with: an ID
             from list_device_tier_configs, or "LATEST"
 
@@ -808,6 +810,7 @@ def deploy_app(
         in_app_update_priority=in_app_update_priority,
         draft=draft,
         countries=tuple(countries or ()),
+        rest_of_world=rest_of_world,
     )
     if err := options.problem(track, rollout_percentage):
         return {"error": err}
@@ -841,6 +844,7 @@ def deploy_app_multilang(
     in_app_update_priority: int | None = None,
     draft: bool = False,
     countries: list[str] | None = None,
+    rest_of_world: bool = False,
     device_tier_config_id: str = "",
 ) -> dict[str, Any]:
     """Deploy an APK or AAB file with multi-language release notes.
@@ -861,6 +865,7 @@ def deploy_app_multilang(
             a running staged rollout with get_releases afterwards. Publish the draft later
             with update_rollout or in the Play Console
         countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
+        rest_of_world: With countries, also include Play's "rest of world"
         device_tier_config_id: Device tier config to build a bundle's APKs with: an ID
             from list_device_tier_configs, or "LATEST"
 
@@ -880,6 +885,7 @@ def deploy_app_multilang(
         in_app_update_priority=in_app_update_priority,
         draft=draft,
         countries=tuple(countries or ()),
+        rest_of_world=rest_of_world,
     )
     if err := options.problem(track, rollout_percentage):
         return {"error": err}
@@ -912,6 +918,7 @@ def promote_release(
     in_app_update_priority: int | None = None,
     draft: bool = False,
     countries: list[str] | None = None,
+    rest_of_world: bool = False,
 ) -> dict[str, Any]:
     """Promote a release, with all its version codes, from one track to another.
 
@@ -929,6 +936,7 @@ def promote_release(
             a running staged rollout with get_releases afterwards. Publish the draft later
             with update_rollout or in the Play Console
         countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
+        rest_of_world: With countries, also include Play's "rest of world"
 
     Returns:
         Promotion result with success status and details
@@ -942,6 +950,7 @@ def promote_release(
         in_app_update_priority=in_app_update_priority,
         draft=draft,
         countries=tuple(countries or ()),
+        rest_of_world=rest_of_world,
     )
     if err := options.problem(to_track, rollout_percentage):
         return {"error": err}
@@ -1128,6 +1137,7 @@ def update_rollout(
     validate_only: bool = False,
     all_countries: bool = False,
     countries: list[str] | None = None,
+    rest_of_world: bool = False,
 ) -> dict[str, Any]:
     """Update the rollout percentage for a staged release.
 
@@ -1145,6 +1155,7 @@ def update_rollout(
             a release that has one
         countries: Limit a staged rollout on production to these countries, e.g. ["VN"].
             They replace the release's current limit, which otherwise stays
+        rest_of_world: With countries, also include Play's "rest of world"
 
     Returns:
         Result with success status and details
@@ -1153,7 +1164,7 @@ def update_rollout(
         return blocked
     if err := _validate_rollout(rollout_percentage):
         return {"error": err}
-    limit = ReleaseOptions(countries=tuple(countries or ()))
+    limit = ReleaseOptions(countries=tuple(countries or ()), rest_of_world=rest_of_world)
     if err := limit.problem(track, rollout_percentage):
         return {"error": err}
     if all_countries and countries:
@@ -1168,7 +1179,7 @@ def update_rollout(
         rollout_percentage=rollout_percentage,
         validate_only=validate_only,
         all_countries=all_countries,
-        countries=limit.countries,
+        country_targeting=limit.targeting(),
     )
 
     return result.model_dump()

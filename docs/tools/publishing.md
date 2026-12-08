@@ -25,6 +25,7 @@ Releases typically flow: `internal` → `alpha` → `beta` → `production`
 | `in_app_update_priority` | int | `0` | 0 to 5, read by the app's in-app update code. The Console cannot set it, and it cannot change after the rollout starts |
 | `draft` | bool | `false` | Create the release without publishing it. It replaces an earlier draft; the live releases stay on the track. If a staged rollout is running, check it with `get_releases` afterwards. Publish the draft with `update_rollout` or in the Console |
 | `countries` | list | all | Limit a staged rollout on `production` to these countries, e.g. `["VN"]` |
+| `rest_of_world` | bool | `false` | With `countries`, also include Play's "rest of world" |
 | `device_tier_config_id` | string | none | Only when deploying a bundle: device tier config ID, or `LATEST` |
 
 `promote_release` keeps the name and the update priority of the source release unless you
@@ -182,6 +183,7 @@ Update the rollout percentage for a staged release. Set to 100 to complete the r
 | `validate_only` | bool | No | Default `false`. Google checks the release, then it is discarded; nothing is published |
 | `all_countries` | bool | No | Default `false`. Remove the release's limit to certain countries. Needed to complete a release that has one |
 | `countries` | array of string | No | Limit a staged rollout on production to these countries, e.g. `["VN"]`. They replace the current limit |
+| `rest_of_world` | bool | No | Default `false`. With `countries`, also include Play's "rest of world" |
 
 ```python
 # Increase rollout to 50%

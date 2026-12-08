@@ -488,6 +488,7 @@ class ReleaseOptions:
     in_app_update_priority: int | None = None
     draft: bool = False
     countries: tuple[str, ...] = ()
+    rest_of_world: bool = False
 
     def problem(self, track: str, rollout_percentage: float) -> str | None:
         """Why Google would refuse these options, or None."""
@@ -500,7 +501,7 @@ class ReleaseOptions:
                 "with update_rollout or in the Play Console"
             )
         if not self.countries:
-            return None
+            return "rest_of_world only goes with countries" if self.rest_of_world else None
         if not all(re.fullmatch(r"[A-Z]{2}", code) for code in self.countries):
             return "countries must be two-letter codes in capitals, e.g. VN"
         if track != "production" or rollout_percentage >= 100:
@@ -521,16 +522,34 @@ class ReleaseOptions:
             fields["name"] = self.name.strip()
         if self.in_app_update_priority is not None:
             fields["inAppUpdatePriority"] = self.in_app_update_priority
-        if self.countries:
-            fields["countryTargeting"] = {"countries": list(self.countries)}
+        if targeting := self.targeting():
+            fields["countryTargeting"] = targeting
         return fields
+
+    def targeting(self) -> dict[str, Any] | None:
+        """The limit to certain countries as a CountryTargeting, or None."""
+        if not self.countries:
+            return None
+        rest = {"includeRestOfWorld": True} if self.rest_of_world else {}
+        return {"countries": list(self.countries), **rest}
 
 
 _DEFAULT_RELEASE = ReleaseOptions()
 
 
-def _newest_version(release: dict[str, Any]) -> int:
-    return max((int(code) for code in release.get("versionCodes", [])), default=0)
+def _versions(release: dict[str, Any]) -> list[int]:
+    """The version codes, highest first: the list of a newer release is greater.
+
+    The highest alone does not tell, because releases can share it (a watch APK that
+    did not change).
+    """
+    return sorted((int(code) for code in release.get("versionCodes", [])), reverse=True)
+
+
+def _limit_text(targeting: dict[str, Any]) -> str:
+    countries = ", ".join(targeting.get("countries", [])) or "some countries"
+    rest = " and the rest of the world" if targeting.get("includeRestOfWorld") else ""
+    return countries + rest
 
 
 def _find_release(
@@ -1318,13 +1337,22 @@ class PlayStoreClient:
         """
         if release["status"] != "draft":
             return [release]
-        current = self._execute(
-            self._get_service()
-            .edits()
-            .tracks()
-            .get(packageName=package_name, editId=edit_id, track=track)
-        )
+        try:
+            current = self._execute(
+                self._get_service()
+                .edits()
+                .tracks()
+                .get(packageName=package_name, editId=edit_id, track=track)
+            )
+        except HttpError as e:
+            if e.resp.status != 404:
+                raise
+            current = {}  # no release yet; the update reports a track that does not exist
         live = [r for r in current.get("releases", []) if r.get("status") != "draft"]
+        if any(set(_versions(release)) <= set(_versions(r)) for r in live):
+            raise PlayStoreClientError(
+                f"Version {_versions(release)[0]} is already released on {track}"
+            )
         return [release, *live]
 
     def _finish_release(
@@ -1805,6 +1833,7 @@ class PlayStoreClient:
             version_code=version_code,
         )
 
+        failure = "Halt failed"
         edit_id: str | None = None
         try:
             service = self._get_service()
@@ -1817,7 +1846,9 @@ class PlayStoreClient:
 
             # Find and update the release
             releases = current_track.get("releases", [])
-            target = _find_release(releases, version_code, track)
+            # A draft can have the same version codes, and there is nothing to halt in it.
+            live = [release for release in releases if release.get("status") != "draft"]
+            target = _find_release(live, version_code, track)
             if target is None:
                 self._delete_edit(package_name, edit_id)
                 return DeploymentResult(
@@ -1825,7 +1856,7 @@ class PlayStoreClient:
                     package_name=package_name,
                     track=track,
                     version_code=version_code,
-                    message=f"Version {version_code} not found in {track}",
+                    message=f"Version {version_code} not found in the live releases of {track}",
                     error="VersionNotFound",
                 )
 
@@ -1852,13 +1883,14 @@ class PlayStoreClient:
                     raise
                 # Google documents the limit only for a running rollout. Stopping the
                 # release matters more than keeping it.
-                countries = ", ".join(target.pop("countryTargeting").get("countries", []))
-                save(edit_id)
-                message += (
-                    f". Google refused to keep its limit to {countries or 'some countries'}: "
-                    "pass countries to update_rollout when you resume it, or it goes to every "
-                    "country"
+                lost = (
+                    "Google refused to keep its limit to "
+                    f"{_limit_text(target.pop('countryTargeting'))}: pass the countries to "
+                    "update_rollout when you resume it, or it goes to every country"
                 )
+                failure = f"Halt without a country limit failed. {lost}"
+                save(edit_id)
+                message += f". {lost}"
 
             return DeploymentResult(
                 success=True,
@@ -1872,7 +1904,7 @@ class PlayStoreClient:
         except Exception as e:
             return self._fail_result(
                 DeploymentResult,
-                "Halt failed",
+                failure,
                 e,
                 edit_id=edit_id,
                 package_name=package_name,
@@ -1889,7 +1921,7 @@ class PlayStoreClient:
         *,
         validate_only: bool = False,
         all_countries: bool = False,
-        countries: tuple[str, ...] = (),
+        country_targeting: dict[str, Any] | None = None,
     ) -> DeploymentResult:
         """Update the rollout percentage for a staged release.
 
@@ -1900,7 +1932,7 @@ class PlayStoreClient:
             rollout_percentage: New rollout percentage (0-100).
             validate_only: Have Google check the release, then discard it.
             all_countries: Remove the release's limit to certain countries.
-            countries: Limit the release to these countries instead of its current limit.
+            country_targeting: CountryTargeting that replaces the release's current one.
 
         Returns:
             Deployment result.
@@ -1940,16 +1972,16 @@ class PlayStoreClient:
 
             if all_countries:
                 target.pop("countryTargeting", None)
-            if countries:
-                target["countryTargeting"] = {"countries": list(countries)}
+            if country_targeting:
+                target["countryTargeting"] = country_targeting
             if rollout_percentage < 100:
                 target["status"] = "inProgress"
                 target["userFraction"] = rollout_percentage / 100.0
             elif "countryTargeting" in target:
                 # Google allows the limit only during a staged rollout.
-                limit = ", ".join(target["countryTargeting"].get("countries", []))
                 raise PlayStoreClientError(
-                    f"Version {version_code} is limited to {limit or 'some countries'}. "
+                    f"Version {version_code} is limited to "
+                    f"{_limit_text(target['countryTargeting'])}. "
                     "Completing it releases it everywhere: pass all_countries=true to do that"
                 )
             else:
@@ -1959,14 +1991,15 @@ class PlayStoreClient:
             # A track has one full and one staged release. The target replaces the
             # one in its place if that is older, and an older staged release in any case.
             newer = [
-                _newest_version(release)
+                release
                 for release in releases
                 if release.get("status") == target["status"]
-                and _newest_version(release) > _newest_version(target)
+                and _versions(release) > _versions(target)
             ]
             if newer:
+                version = max(set(_versions(newer[0])) - set(_versions(target)))
                 raise PlayStoreClientError(
-                    f"Version {newer[0]} is newer and already "
+                    f"Version {version} is newer and already "
                     + (
                         f"fully released on {track}. Version {version_code} cannot replace it"
                         if target["status"] == "completed"
@@ -1978,7 +2011,7 @@ class PlayStoreClient:
                 if release is target:
                     return False
                 if release.get("status") == "inProgress":
-                    return _newest_version(release) <= _newest_version(target)
+                    return _versions(release) <= _versions(target)
                 return target["status"] == "completed" and release.get("status") == "completed"
 
             releases = [release for release in releases if not replaced(release)]
