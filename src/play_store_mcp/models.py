@@ -368,6 +368,9 @@ class AppImage(BaseModel):
     url: str | None = Field(None, description="URL where the image is served")
     sha1: str | None = Field(None, description="SHA1 hash of the image content")
     sha256: str | None = Field(None, description="SHA256 hash of the image content")
+    ai_generated_state: str | None = Field(
+        None, description="Whether the developer declared the image as made by AI"
+    )
 
 
 class ImageDeleteResult(OperationResult):
@@ -693,6 +696,17 @@ class GeneratedApksDownload(BaseModel):
         description=(
             "Kind of generated APK: split, standalone, universal, asset_pack_slice, or recovery"
         ),
+    )
+    module_name: str | None = Field(None, description="Module the APK belongs to")
+    split_id: str | None = Field(None, description="Split ID; empty for the main split")
+    variant_id: int | None = Field(None, description="ID of the generated variant")
+    slice_id: str | None = Field(None, description="Asset slice ID")
+    version: str | None = Field(None, description="Asset module version")
+    recovery_id: str | None = Field(None, description="ID of the recovery action")
+    recovery_status: str | None = Field(None, description="Status of the recovery action")
+    unprotected: bool = Field(False, description="Built without Google's automatic protection")
+    certificate_sha256: str | None = Field(
+        None, description="SHA256 hash of the certificate that signed the APK"
     )
 
 

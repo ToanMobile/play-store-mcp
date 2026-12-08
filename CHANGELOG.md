@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > always null. `list_voided_purchases` now includes subscription orders. A draft release
 > has `rollout_percentage` 0, not 100. `list_subscription_offers` and
 > `list_purchase_option_offers` return the number of regions unless `include_regions` is set.
+> `list_one_time_products` leaves out regional prices and translations unless
+> `include_details` is set.
 
 ### Fixed (fork) — Play tools hid data or sent the wrong thing
 - `update_rollout` to 100% failed when the track still had the previous full release,
@@ -41,15 +43,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `list_voided_purchases` left out subscriptions.
 - `promote_release` reset the in-app update priority to 0 and dropped the release name. Of
   a release with several version codes it promoted only one.
+- `update_rollout`, `promote_release` and `halt_release` took the first release when a version
+  code is in two of them. They now ask for another version code.
+- Uploads and `update_testers` discarded the edit when it was unclear if it was saved.
+- `halt_release` tries again without the limit to certain countries if Google refuses it.
 - `patch_one_time_product` was described as creating products but could not.
 - Subscriptions, offers, one-time products, in-app products, orders, purchases, releases,
-  users, external transactions and recovery actions now come with all their fields: for
+  users, external transactions, images, generated APKs and recovery actions now come with all their fields: for
   example translations, offer targeting and regions, order totals and tax. A test compares
   them with Google's schema. Names, email and postal addresses of buyers stay out.
 
 ### Added (fork) — options of the Play API
 - `deploy_app`, `deploy_app_multilang` and `promote_release`: `release_name`,
-  `in_app_update_priority`, `draft`, `countries`. `update_rollout`: `all_countries`.
+  `in_app_update_priority`, `draft`, `countries`. `update_rollout`: `countries`,
+  `all_countries`.
 - `PLAY_STORE_MCP_NOT_SENT_FOR_REVIEW` for apps whose last update was rejected.
 - `allow_missing` for the three catalog patches and `update_in_app_product`.
 - `list_voided_purchases`: a period and partial refunds. `revoke_subscription_purchase`: one

@@ -785,8 +785,9 @@ def deploy_app(
         release_name: Name shown in the Play Console only (default: the version name)
         in_app_update_priority: 0 to 5, for the app's in-app update code (default: 0).
             The Console cannot set it, and it cannot change after the rollout starts
-        draft: Create the release without publishing it. Publish it later with
-            update_rollout or in the Play Console
+        draft: Create the release without publishing it. The live releases stay, but check
+            a running staged rollout with get_releases afterwards. Publish the draft later
+            with update_rollout or in the Play Console
         countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
         device_tier_config_id: Device tier config to build a bundle's APKs with: an ID
             from list_device_tier_configs, or "LATEST"
@@ -798,6 +799,8 @@ def deploy_app(
         return blocked
     if err := _validate_deploy_file(file_path):
         return {"error": err}
+    if device_tier_config_id.strip() and not file_path.lower().endswith(".aab"):
+        return {"error": "device_tier_config_id needs an app bundle (.aab)"}
     if err := _validate_rollout(rollout_percentage):
         return {"error": err}
     options = ReleaseOptions(
@@ -854,8 +857,9 @@ def deploy_app_multilang(
         release_name: Name shown in the Play Console only (default: the version name)
         in_app_update_priority: 0 to 5, for the app's in-app update code (default: 0).
             The Console cannot set it, and it cannot change after the rollout starts
-        draft: Create the release without publishing it. Publish it later with
-            update_rollout or in the Play Console
+        draft: Create the release without publishing it. The live releases stay, but check
+            a running staged rollout with get_releases afterwards. Publish the draft later
+            with update_rollout or in the Play Console
         countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
         device_tier_config_id: Device tier config to build a bundle's APKs with: an ID
             from list_device_tier_configs, or "LATEST"
@@ -867,6 +871,8 @@ def deploy_app_multilang(
         return blocked
     if err := _validate_deploy_file(file_path):
         return {"error": err}
+    if device_tier_config_id.strip() and not file_path.lower().endswith(".aab"):
+        return {"error": "device_tier_config_id needs an app bundle (.aab)"}
     if err := _validate_rollout(rollout_percentage):
         return {"error": err}
     options = ReleaseOptions(
@@ -919,8 +925,9 @@ def promote_release(
         release_name: Name shown in the Play Console only (default: that of the source release)
         in_app_update_priority: 0 to 5, for the app's in-app update code (default: the same).
             The Console cannot set it, and it cannot change after the rollout starts
-        draft: Create the release without publishing it. Publish it later with
-            update_rollout or in the Play Console
+        draft: Create the release without publishing it. The live releases stay, but check
+            a running staged rollout with get_releases afterwards. Publish the draft later
+            with update_rollout or in the Play Console
         countries: Limit a staged rollout on production to these countries, e.g. ["VN"]
 
     Returns:
@@ -1120,6 +1127,7 @@ def update_rollout(
     rollout_percentage: float,
     validate_only: bool = False,
     all_countries: bool = False,
+    countries: list[str] | None = None,
 ) -> dict[str, Any]:
     """Update the rollout percentage for a staged release.
 
@@ -1135,6 +1143,8 @@ def update_rollout(
         validate_only: Have Google check the change and then discard it. Nothing is published.
         all_countries: Remove the release's limit to certain countries. Needed to complete
             a release that has one
+        countries: Limit a staged rollout on production to these countries, e.g. ["VN"].
+            They replace the release's current limit, which otherwise stays
 
     Returns:
         Result with success status and details
@@ -1143,6 +1153,11 @@ def update_rollout(
         return blocked
     if err := _validate_rollout(rollout_percentage):
         return {"error": err}
+    limit = ReleaseOptions(countries=tuple(countries or ()))
+    if err := limit.problem(track, rollout_percentage):
+        return {"error": err}
+    if all_countries and countries:
+        return {"error": "Pass countries or all_countries, not both"}
 
     client = get_client_from_context()
 
@@ -1153,6 +1168,7 @@ def update_rollout(
         rollout_percentage=rollout_percentage,
         validate_only=validate_only,
         all_countries=all_countries,
+        countries=limit.countries,
     )
 
     return result.model_dump()
@@ -2032,11 +2048,12 @@ def get_review(
 # =============================================================================
 
 
-def _summarize_regional_prices(base_plan: dict[str, Any]) -> dict[str, Any]:
-    """Replace the per-region prices of a base plan or offer phase with their count."""
+def _summarize_regional_prices(plan: dict[str, Any]) -> dict[str, Any]:
+    """Replace the per-region prices of a base plan, offer phase or purchase option by a count."""
+    tables = ("regionalConfigs", "regionalPricingAndAvailabilityConfigs")
     # Google's JSON omits empty repeated fields: no key means zero regions.
-    summary = {key: value for key, value in base_plan.items() if key != "regionalConfigs"}
-    configs = base_plan.get("regionalConfigs")
+    summary = {key: value for key, value in plan.items() if key not in tables}
+    configs = plan.get(tables[0]) or plan.get(tables[1])
     summary["regionalConfigCount"] = len(configs) if isinstance(configs, list) else 0
     return summary
 
@@ -2653,11 +2670,17 @@ def get_one_time_product(
 @mcp.tool(annotations=_READ_TOOL)
 def list_one_time_products(
     package_name: str,
+    include_details: bool = False,
 ) -> list[dict[str, Any]]:
     """List all one-time products for an app.
 
+    Regional prices and translations are left out by default, because a product can
+    have about 170 and 80 of them. Each purchase option has a regionalConfigCount, and
+    listing_languages names the translations; get_one_time_product has it all.
+
     Args:
         package_name: App package name
+        include_details: Include every regional price and translation
 
     Returns:
         List of one-time products
@@ -2665,7 +2688,18 @@ def list_one_time_products(
     client = get_client_from_context()
 
     products = client.list_one_time_products(package_name)
-    return [product.model_dump() for product in products]
+    if include_details:
+        return [product.model_dump() for product in products]
+    return [
+        {
+            **product.model_dump(exclude={"listings"}),
+            "purchase_options": [
+                _summarize_regional_prices(option) for option in product.purchase_options
+            ],
+            "listing_languages": [listing.get("languageCode") for listing in product.listings],
+        }
+        for product in products
+    ]
 
 
 @mcp.tool(annotations=_READ_TOOL)
@@ -3059,7 +3093,8 @@ def batch_update_purchase_option_offers(
         product_id: Parent one-time product ID ('-' wildcard allowed)
         purchase_option_id: Parent purchase option ID ('-' wildcard allowed)
         requests: List of UpdateOneTimeProductOfferRequest bodies (each with
-            oneTimeProductOffer, updateMask, and optional allowMissing / latencyTolerance)
+            oneTimeProductOffer, updateMask, and optional allowMissing / latencyTolerance /
+            regionsVersion, by default the current one)
 
     Returns:
         List of updated one-time product offers, or an error object in read-only mode
@@ -4706,7 +4741,8 @@ def list_generated_apks(
         version_code: Version code of the app bundle
 
     Returns:
-        List of downloadable generated APKs with their download IDs and types
+        List of downloadable generated APKs with their download IDs and types, and the
+        module, split, variant, recovery action and signing certificate they belong to
     """
     client = get_client_from_context()
 

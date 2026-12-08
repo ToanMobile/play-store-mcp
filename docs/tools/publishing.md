@@ -23,7 +23,7 @@ Releases typically flow: `internal` → `alpha` → `beta` → `production`
 |---|---|---|---|
 | `release_name` | string | version name | Name shown in the Play Console only |
 | `in_app_update_priority` | int | `0` | 0 to 5, read by the app's in-app update code. The Console cannot set it, and it cannot change after the rollout starts |
-| `draft` | bool | `false` | Create the release without publishing it. Publish it with `update_rollout` or in the Console |
+| `draft` | bool | `false` | Create the release without publishing it. It replaces an earlier draft; the live releases stay on the track. If a staged rollout is running, check it with `get_releases` afterwards. Publish the draft with `update_rollout` or in the Console |
 | `countries` | list | all | Limit a staged rollout on `production` to these countries, e.g. `["VN"]` |
 | `device_tier_config_id` | string | none | Only when deploying a bundle: device tier config ID, or `LATEST` |
 
@@ -151,7 +151,7 @@ get_releases("com.example.myapp")
 
 ## halt_release
 
-Halt a staged rollout. Stops the release so users stop receiving updates.
+Halt a staged rollout. Stops the release so users stop receiving updates. If Google refuses to halt a release that is limited to some countries, the limit is removed and the result says so.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -171,7 +171,7 @@ halt_release(
 
 ## update_rollout
 
-Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft, which replaces an older release that is still in a staged rollout.
+Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft, which replaces an older release that is still in a staged rollout. A newer release in its place is never replaced: the tool refuses.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -181,6 +181,7 @@ Update the rollout percentage for a staged release. Set to 100 to complete the r
 | `rollout_percentage` | float | Yes | New rollout percentage (0–100) |
 | `validate_only` | bool | No | Default `false`. Google checks the release, then it is discarded; nothing is published |
 | `all_countries` | bool | No | Default `false`. Remove the release's limit to certain countries. Needed to complete a release that has one |
+| `countries` | array of string | No | Limit a staged rollout on production to these countries, e.g. `["VN"]`. They replace the current limit |
 
 ```python
 # Increase rollout to 50%

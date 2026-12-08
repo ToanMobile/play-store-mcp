@@ -802,6 +802,7 @@ List all one-time products for an app. Read-only (available in read-only mode).
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `package_name` | string | Yes | App package name |
+| `include_details` | bool | No | Include every regional price and translation, not only the number of regions and the languages (default: false) |
 
 ```python
 list_one_time_products("com.example.myapp")
@@ -1054,7 +1055,7 @@ Create or update multiple one-time product offers in a single operation. **Write
 | `package_name` | string | Yes | App package name |
 | `product_id` | string | Yes | Parent one-time product ID (`-` wildcard allowed) |
 | `purchase_option_id` | string | Yes | Parent purchase option ID (`-` wildcard allowed) |
-| `requests` | array of object | Yes | UpdateOneTimeProductOfferRequest bodies (each with `oneTimeProductOffer`, `updateMask`, and optional `allowMissing` / `latencyTolerance`) |
+| `requests` | array of object | Yes | UpdateOneTimeProductOfferRequest bodies (each with `oneTimeProductOffer`, `updateMask`, and optional `regionsVersion` / `allowMissing` / `latencyTolerance`) |
 
 ```python
 batch_update_purchase_option_offers(
@@ -1574,7 +1575,8 @@ List the downloadable APKs generated from an app bundle version. Google Play
 produces split, standalone, universal, asset-pack-slice, and recovery APKs; this
 flattens the per-signing-key response into one entry per downloadable APK, each
 with a `download_id` and an `apk_type` (`split`, `standalone`, `universal`,
-`asset_pack_slice`, or `recovery`). Read-only (available in read-only mode).
+`asset_pack_slice`, or `recovery`), and the module, split, variant, recovery action and
+signing certificate it belongs to. Read-only (available in read-only mode).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

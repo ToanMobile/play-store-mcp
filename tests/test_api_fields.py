@@ -143,6 +143,7 @@ RENAMED = {
         "purchaseTimeMillis": "purchase_time",
         "voidedTimeMillis": "voided_time",
     },
+    "Image": {"id": "image_id"},
     "TrackRelease": {"name": "version_name", "userFraction": "rollout_percentage"},
     "AppDetails": {
         "contactEmail": "developer_email",
@@ -204,6 +205,13 @@ READS: list[tuple[str, str, dict[str, Any], str, str | None]] = [
         {},
         f"{ROOT}/purchases/voidedpurchases",
         "voidedPurchases",
+    ),
+    (
+        "Image",
+        "list_images",
+        {"language": "vi", "image_type": "icon"},
+        f"{EDIT}/listings/vi/icon",
+        "images",
     ),
     ("AppRecoveryAction", "list_app_recoveries", {"version_code": 7}, f"{ROOT}/appRecoveries", ""),
 ]
@@ -297,6 +305,43 @@ async def test_product_lists_name_translations_and_prices_instead_of_repeating_t
     assert "prices" not in short
     [full] = (await _call("list_in_app_products", include_details=True))["result"]
     assert (full["prices"], full["listings"]) == (product["prices"], product["listings"])
+
+
+async def test_one_time_product_lists_count_regions_and_name_languages(play):
+    option = {
+        "purchaseOptionId": "buy",
+        "regionalPricingAndAvailabilityConfigs": [{"regionCode": "VN"}, {"regionCode": "US"}],
+    }
+    listings = [{"languageCode": "vi", "title": "Pro"}]
+    play.answers["GET", f"{ROOT}/oneTimeProducts"] = {
+        "oneTimeProducts": [
+            {"productId": "life", "purchaseOptions": [option], "listings": listings}
+        ]
+    }
+    [short] = (await _call("list_one_time_products"))["result"]
+    assert short["purchase_options"] == [{"purchaseOptionId": "buy", "regionalConfigCount": 2}]
+    assert short["listing_languages"] == ["vi"]
+    assert "listings" not in short
+    [full] = (await _call("list_one_time_products", include_details=True))["result"]
+    assert (full["purchase_options"], full["listings"]) == ([option], listings)
+
+
+async def test_generated_apks_say_what_they_are(play):
+    names = {
+        name: prop["items"]["$ref"] if "items" in prop else prop.get("$ref", "")
+        for name, prop in SCHEMAS["GeneratedApksPerSigningKey"]["properties"].items()
+        if "enerated" in name
+    }
+    for name, schema in names.items():
+        apk = _sample({"$ref": schema})
+        entry = {"certificateSha256Hash": "AB", name: [apk]}
+        if name == "generatedUniversalApk":
+            entry[name] = apk
+        play.answers["GET", f"{ROOT}/generatedApks/7"] = {"generatedApks": [entry]}
+        [returned] = (await _call("list_generated_apks", version_code=7))["result"]
+        assert _missing(schema, returned) == []
+        assert returned["certificate_sha256"] == "AB"
+        assert returned["unprotected"] == name.startswith("unprotected")
 
 
 async def test_offer_lists_count_regions_instead_of_repeating_them(play):
@@ -677,10 +722,127 @@ async def test_publishing_a_draft_replaces_an_older_staged_release(releases, per
 async def test_a_newer_staged_release_and_other_drafts_are_left_alone(releases):
     newer = {"versionCodes": ["9"], "status": "inProgress", "userFraction": 0.1}
     draft = {"versionCodes": ["10"], "status": "draft"}
-    halted = {**STAGED, "status": "halted"}
+    halted = {"versionCodes": ["7"], "status": "halted", "userFraction": 0.1}
     releases.answers["GET", PRODUCTION] = {"releases": [draft, newer, halted, OLD]}
-    await _call("update_rollout", track="production", version_code=7, rollout_percentage=20)
-    assert _put(releases) == [draft, newer, {**STAGED, "userFraction": 0.2}, OLD]
+    arguments = {"track": "production", "version_code": 7}
+    # Two staged releases cannot run at once.
+    refused = await _call("update_rollout", **arguments, rollout_percentage=20)
+    assert "Version 9 is newer and already in a staged rollout" in refused["error"]
+    assert releases.commits == 0
+    await _call("update_rollout", **arguments, rollout_percentage=100)
+    assert _put(releases) == [draft, newer, {"versionCodes": ["7"], "status": "completed"}]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("update_rollout", {"track": "production", "rollout_percentage": 50}),
+        ("halt_release", {"track": "production"}),
+        ("promote_release", {"from_track": "production", "to_track": "beta"}),
+    ],
+)
+async def test_a_version_code_of_two_releases_is_refused(releases, tool, arguments):
+    full = {"versionCodes": ["3", "6"], "status": "completed"}
+    staged = {**STAGED, "versionCodes": ["3", "7"]}
+    releases.answers["GET", PRODUCTION] = {"releases": [full, staged]}
+    result = await _call(tool, **arguments, version_code=3)
+    assert "more than one release" in result["error"]
+    assert releases.commits == 0
+
+
+@pytest.mark.parametrize("status", [400, 503])
+async def test_an_edit_that_may_be_saved_is_not_discarded(releases, status):
+    releases.answers["PUT", f"{EDIT}/testers/beta"] = {}
+    releases.answers["DELETE", EDIT] = b""
+    releases.answers[COMMIT] = _error(status)
+    result = await _call("update_testers", track="beta", google_groups=["qa@example.com"])
+    assert result["success"] is False
+    assert releases.count("DELETE", EDIT) == (status == 400)
+
+
+async def test_an_older_release_does_not_replace_a_newer_full_one(releases):
+    forgotten = {"versionCodes": ["5"], "status": "draft"}
+    releases.answers["GET", PRODUCTION] = {"releases": [forgotten, OLD]}
+    releases.answers["DELETE", EDIT] = b""
+    arguments = {"track": "production", "version_code": 5, "rollout_percentage": 100}
+    result = await _call("update_rollout", **arguments)
+    assert result["success"] is False
+    assert "Version 6 is newer" in result["error"]
+    assert releases.commits == 0
+
+
+async def test_a_draft_can_be_published_to_some_countries(releases):
+    draft = {"versionCodes": ["8"], "status": "draft"}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, OLD]}
+    arguments = {"track": "production", "version_code": 8, "countries": ["VN"]}
+    await _call("update_rollout", **arguments, rollout_percentage=20)
+    assert _put(releases) == [
+        {
+            "versionCodes": ["8"],
+            "status": "inProgress",
+            "userFraction": 0.2,
+            "countryTargeting": {"countries": ["VN"]},
+        },
+        OLD,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"rollout_percentage": 100}, "staged rollout"),
+        ({"rollout_percentage": 20, "track": "beta"}, "staged rollout"),
+        ({"rollout_percentage": 20, "all_countries": True}, "not both"),
+    ],
+)
+async def test_countries_that_cannot_apply_are_refused(releases, options, message):
+    arguments = {"track": "production", "version_code": 7, "countries": ["VN"]} | options
+    assert message in (await _call("update_rollout", **arguments))["error"]
+    assert releases.sent == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "extra"), [("deploy_app", {}), ("deploy_app_multilang", {"release_notes": {}})]
+)
+async def test_a_device_tier_config_needs_a_bundle(releases, tmp_path, tool, extra):
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"apk")
+    arguments = {"track": "beta", "file_path": str(apk), "device_tier_config_id": "LATEST"}
+    result = await _call(tool, **arguments, **extra)
+    assert "needs an app bundle" in result["error"]
+    assert releases.sent == []
+
+
+async def test_a_promoted_draft_leaves_the_live_releases_alone(releases):
+    draft = {"versionCodes": ["8"], "status": "draft"}
+    releases.answers["GET", f"{EDIT}/tracks/beta"] = {"releases": [{**OLD, "versionCodes": ["9"]}]}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, STAGED, OLD]}
+    arguments = {"from_track": "beta", "to_track": "production", "version_code": 9}
+    await _call("promote_release", **arguments, draft=True)
+    [sent, *others] = _put(releases)
+    assert (sent["versionCodes"], sent["status"]) == (["9"], "draft")
+    assert others == [STAGED, OLD]
+
+
+@pytest.mark.parametrize("refused_at", [("PUT", PRODUCTION), COMMIT])
+async def test_a_release_limited_to_countries_can_always_be_halted(releases, refused_at):
+    limited = {**STAGED, "countryTargeting": {"countries": ["VN"]}}
+    releases.answers["GET", PRODUCTION] = {"releases": [limited, OLD]}
+    releases.answers[refused_at] = [_error(400), {}]
+    result = await _call("halt_release", track="production", version_code=7)
+    assert result["success"] is True
+    assert "limit to VN" in result["message"]
+    first, second = [b["releases"] for m, p, b in releases.sent if (m, p) == ("PUT", PRODUCTION)]
+    assert first == [{**limited, "status": "halted"}, OLD]
+    assert second == [{**STAGED, "status": "halted"}, OLD]
+
+
+async def test_halting_keeps_the_countries_when_google_accepts_them(releases):
+    limited = {**STAGED, "countryTargeting": {"countries": ["VN"]}}
+    releases.answers["GET", PRODUCTION] = {"releases": [limited, OLD]}
+    result = await _call("halt_release", track="production", version_code=7)
+    assert result["message"] == "Successfully halted version 7 on production"
+    assert _put(releases) == [{**limited, "status": "halted"}, OLD]
 
 
 async def test_a_promotion_takes_every_version_code_of_the_release(releases):
@@ -737,7 +899,8 @@ async def test_a_deployment_sends_its_options(releases, tool, extra):
         device_tier_config_id="LATEST",
         **extra,
     )
-    [sent] = _put(releases)
+    [sent, *live] = _put(releases)
+    assert live == [STAGED, OLD]
     sent.pop("releaseNotes", None)
     assert sent == {
         "versionCodes": ["8"],
@@ -848,6 +1011,22 @@ async def test_the_notice_survives_a_code_mode_program(releases, monkeypatch, re
     async with Client(coded) as client:
         result = await client.call_tool("execute", {"code": program})
     assert "NOT sent for review" in " ".join(block.text for block in result.content)
+
+
+async def test_the_notice_survives_a_program_that_fails_later(releases, monkeypatch):
+    monkeypatch.setenv(client_module.NOT_SENT_FOR_REVIEW_ENV, "1")
+    releases.answers[COMMIT] = [ASKS, {"id": "e1"}]
+    tool, arguments = EDITS[0]
+    call = f"call_tool('{tool}', { ({'package_name': PKG} | arguments)!r})"
+    coded = FastMCP("coded", middleware=[ReviewNoticeMiddleware()], transforms=[CodeMode()])
+    coded.tool(getattr(server, tool))
+    async with Client(coded) as client:
+        result = await client.call_tool(
+            "execute", {"code": f"r = await {call}\nreturn r['nope']"}, raise_on_error=False
+        )
+    assert result.is_error
+    assert "nope" in result.content[0].text
+    assert "NOT sent for review" in result.content[0].text
 
 
 async def test_an_unclear_second_commit_is_not_reported_as_parked(releases, monkeypatch):

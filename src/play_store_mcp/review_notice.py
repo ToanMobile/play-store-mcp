@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent
@@ -19,7 +20,8 @@ class ReviewNoticeMiddleware(Middleware):
     """Add ``review_notice`` to the result of every tool that commits an edit.
 
     About twenty tools do, and each would otherwise report plain success. In code
-    mode the result of the program gets the notice too, whatever it returns.
+    mode the result of the program gets the notice too, whatever it returns, and so
+    does the error of a program that fails after the change was saved.
     """
 
     async def on_call_tool(
@@ -32,12 +34,16 @@ class ReviewNoticeMiddleware(Middleware):
         token = review_notices.set(notices)
         try:
             result = await call_next(context)
+        except Exception as e:
+            if not notices or notices[0] in str(e):
+                raise
+            raise ToolError(f"{e}. review_notice: {notices[0]}") from e
         finally:
             review_notices.reset(token)
+            if outer is not None:
+                outer.extend(notices)
         if not notices:
             return result
-        if outer is not None:
-            outer.extend(notices)
         if isinstance(result.structured_content, dict):
             return ToolResult(
                 structured_content={**result.structured_content, "review_notice": notices[0]},

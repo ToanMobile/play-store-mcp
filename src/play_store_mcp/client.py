@@ -533,6 +533,19 @@ def _newest_version(release: dict[str, Any]) -> int:
     return max((int(code) for code in release.get("versionCodes", [])), default=0)
 
 
+def _find_release(
+    releases: list[dict[str, Any]], version_code: int, track: str
+) -> dict[str, Any] | None:
+    """The release of ``track`` with this version code, or None."""
+    matching = [r for r in releases if str(version_code) in map(str, r.get("versionCodes", []))]
+    if len(matching) > 1:
+        raise PlayStoreClientError(
+            f"Version {version_code} is in more than one release of track {track}. Use a "
+            "version code that only the intended release has"
+        )
+    return matching[0] if matching else None
+
+
 class _UnknownOutcomeError(PlayStoreClientError):
     """Google gave no clear answer to a write, so it may have taken effect."""
 
@@ -1295,6 +1308,25 @@ class PlayStoreClient:
             raise _UnknownOutcomeError(e) from e
         self._logger.debug("Committed edit", package_name=package_name, edit_id=edit_id)
 
+    def _with_live_releases(
+        self, package_name: str, edit_id: str, track: str, release: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """The releases to send for a new one on ``track``.
+
+        A published release replaces the others. A draft must not: sent alone, it
+        can stop the staged rollout that is running on the track.
+        """
+        if release["status"] != "draft":
+            return [release]
+        current = self._execute(
+            self._get_service()
+            .edits()
+            .tracks()
+            .get(packageName=package_name, editId=edit_id, track=track)
+        )
+        live = [r for r in current.get("releases", []) if r.get("status") != "draft"]
+        return [release, *live]
+
     def _finish_release(
         self, edit_id: str, result: DeploymentResult, *, validate_only: bool
     ) -> DeploymentResult:
@@ -1337,10 +1369,8 @@ class PlayStoreClient:
         try:
             result = change(service, edit_id)
             self._commit_edit(package_name, edit_id)
-        except _UnknownOutcomeError:
-            raise
-        except Exception:
-            self._delete_edit(package_name, edit_id)
+        except Exception as e:
+            self._discard_failed_edit(package_name, edit_id, e)
             raise
         return result
 
@@ -1360,6 +1390,11 @@ class PlayStoreClient:
             # ``finally`` blocks, where raising would replace a good result;
             # an abandoned edit expires on its own.
             self._logger.debug("Edit cleanup failed", error=str(e))
+
+    def _discard_failed_edit(self, package_name: str, edit_id: str, error: Exception) -> None:
+        """Delete the edit, unless its commit may have gone through."""
+        if not isinstance(error, _UnknownOutcomeError):
+            self._delete_edit(package_name, edit_id)
 
     def _fail_result(
         self,
@@ -1403,9 +1438,8 @@ class PlayStoreClient:
         """
         reason = error.reason if isinstance(error, HttpError) else str(error)
         self._logger.exception(context, error=str(error))
-        unconfirmed = isinstance(error, _UnknownOutcomeError)
-        if edit_id is not None and package_name is not None and not unconfirmed:
-            self._delete_edit(package_name, edit_id)
+        if edit_id is not None and package_name is not None:
+            self._discard_failed_edit(package_name, edit_id, error)
         if package_name is not None:
             extra_fields = {"package_name": package_name, **extra_fields}
         return result_cls(
@@ -1599,7 +1633,9 @@ class PlayStoreClient:
             )
 
             # Update track
-            track_body = {"releases": [release_body]}
+            track_body = {
+                "releases": self._with_live_releases(package_name, edit_id, track, release_body)
+            }
             self._execute(
                 service.edits()
                 .tracks()
@@ -1683,12 +1719,9 @@ class PlayStoreClient:
             )
 
             # Find the release with matching version code
-            source_release = None
-            for release in source_track.get("releases", []):
-                version_codes = [int(vc) for vc in release.get("versionCodes", [])]
-                if version_code in version_codes:
-                    source_release = release
-                    break
+            source_release = _find_release(
+                source_track.get("releases", []), version_code, from_track
+            )
 
             if not source_release:
                 self._delete_edit(package_name, edit_id)
@@ -1715,6 +1748,7 @@ class PlayStoreClient:
             }
 
             # Update target track
+            releases = self._with_live_releases(package_name, edit_id, to_track, new_release)
             self._execute(
                 service.edits()
                 .tracks()
@@ -1722,7 +1756,7 @@ class PlayStoreClient:
                     packageName=package_name,
                     editId=edit_id,
                     track=to_track,
-                    body={"releases": [new_release]},
+                    body={"releases": releases},
                 )
             )
 
@@ -1783,15 +1817,8 @@ class PlayStoreClient:
 
             # Find and update the release
             releases = current_track.get("releases", [])
-            updated = False
-            for release in releases:
-                version_codes = [int(vc) for vc in release.get("versionCodes", [])]
-                if version_code in version_codes:
-                    release["status"] = "halted"
-                    updated = True
-                    break
-
-            if not updated:
+            target = _find_release(releases, version_code, track)
+            if target is None:
                 self._delete_edit(package_name, edit_id)
                 return DeploymentResult(
                     success=False,
@@ -1802,19 +1829,36 @@ class PlayStoreClient:
                     error="VersionNotFound",
                 )
 
-            # Update track
-            self._execute(
-                service.edits()
-                .tracks()
-                .update(
-                    packageName=package_name,
-                    editId=edit_id,
-                    track=track,
-                    body={"releases": releases},
-                )
-            )
+            target["status"] = "halted"
+            message = f"Successfully halted version {version_code} on {track}"
 
-            self._commit_edit(package_name, edit_id)
+            def save(edit: str) -> None:
+                self._execute(
+                    service.edits()
+                    .tracks()
+                    .update(
+                        packageName=package_name,
+                        editId=edit,
+                        track=track,
+                        body={"releases": releases},
+                    )
+                )
+                self._commit_edit(package_name, edit)
+
+            try:
+                save(edit_id)
+            except HttpError as e:
+                if e.resp.status != 400 or "countryTargeting" not in target:
+                    raise
+                # Google documents the limit only for a running rollout. Stopping the
+                # release matters more than keeping it.
+                countries = ", ".join(target.pop("countryTargeting").get("countries", []))
+                save(edit_id)
+                message += (
+                    f". Google refused to keep its limit to {countries or 'some countries'}: "
+                    "pass countries to update_rollout when you resume it, or it goes to every "
+                    "country"
+                )
 
             return DeploymentResult(
                 success=True,
@@ -1822,7 +1866,7 @@ class PlayStoreClient:
                 package_name=package_name,
                 track=track,
                 version_code=version_code,
-                message=f"Successfully halted version {version_code} on {track}",
+                message=message,
             )
 
         except Exception as e:
@@ -1845,6 +1889,7 @@ class PlayStoreClient:
         *,
         validate_only: bool = False,
         all_countries: bool = False,
+        countries: tuple[str, ...] = (),
     ) -> DeploymentResult:
         """Update the rollout percentage for a staged release.
 
@@ -1855,6 +1900,7 @@ class PlayStoreClient:
             rollout_percentage: New rollout percentage (0-100).
             validate_only: Have Google check the release, then discard it.
             all_countries: Remove the release's limit to certain countries.
+            countries: Limit the release to these countries instead of its current limit.
 
         Returns:
             Deployment result.
@@ -1879,14 +1925,7 @@ class PlayStoreClient:
 
             # Find and update the release
             releases = current_track.get("releases", [])
-            target = next(
-                (
-                    release
-                    for release in releases
-                    if version_code in [int(vc) for vc in release.get("versionCodes", [])]
-                ),
-                None,
-            )
+            target = _find_release(releases, version_code, track)
 
             if target is None:
                 self._delete_edit(package_name, edit_id)
@@ -1901,14 +1940,16 @@ class PlayStoreClient:
 
             if all_countries:
                 target.pop("countryTargeting", None)
+            if countries:
+                target["countryTargeting"] = {"countries": list(countries)}
             if rollout_percentage < 100:
                 target["status"] = "inProgress"
                 target["userFraction"] = rollout_percentage / 100.0
             elif "countryTargeting" in target:
                 # Google allows the limit only during a staged rollout.
-                countries = ", ".join(target["countryTargeting"].get("countries", []))
+                limit = ", ".join(target["countryTargeting"].get("countries", []))
                 raise PlayStoreClientError(
-                    f"Version {version_code} is limited to {countries or 'some countries'}. "
+                    f"Version {version_code} is limited to {limit or 'some countries'}. "
                     "Completing it releases it everywhere: pass all_countries=true to do that"
                 )
             else:
@@ -1916,12 +1957,28 @@ class PlayStoreClient:
                 target.pop("userFraction", None)
 
             # A track has one full and one staged release. The target replaces the
-            # one in its place, and an older staged release in any case.
+            # one in its place if that is older, and an older staged release in any case.
+            newer = [
+                _newest_version(release)
+                for release in releases
+                if release.get("status") == target["status"]
+                and _newest_version(release) > _newest_version(target)
+            ]
+            if newer:
+                raise PlayStoreClientError(
+                    f"Version {newer[0]} is newer and already "
+                    + (
+                        f"fully released on {track}. Version {version_code} cannot replace it"
+                        if target["status"] == "completed"
+                        else f"in a staged rollout on {track}. Halt or complete it first"
+                    )
+                )
+
             def replaced(release: dict[str, Any]) -> bool:
                 if release is target:
                     return False
                 if release.get("status") == "inProgress":
-                    return _newest_version(release) < _newest_version(target)
+                    return _newest_version(release) <= _newest_version(target)
                 return target["status"] == "completed" and release.get("status") == "completed"
 
             releases = [release for release in releases if not replaced(release)]
@@ -5392,7 +5449,7 @@ class PlayStoreClient:
         except Exception as e:
             self._logger.exception("Failed to update testers", error=str(e))
             if edit_id is not None:
-                self._delete_edit(package_name, edit_id)
+                self._discard_failed_edit(package_name, edit_id, e)
             return {"success": False, "track": track, "error": str(e)}
 
     # =========================================================================
@@ -5671,7 +5728,7 @@ class PlayStoreClient:
             raise PlayStoreClientError(f"Failed to upload APK: {_http_error_detail(e)}") from e
         except Exception as e:
             self._logger.exception("Failed to upload APK", error=str(e))
-            self._delete_edit(package_name, edit_id)
+            self._discard_failed_edit(package_name, edit_id, e)
             raise PlayStoreClientError(self._upload_failure_message("APK", e)) from e
 
     def upload_bundle(
@@ -5737,7 +5794,7 @@ class PlayStoreClient:
             raise PlayStoreClientError(f"Failed to upload bundle: {_http_error_detail(e)}") from e
         except Exception as e:
             self._logger.exception("Failed to upload bundle", error=str(e))
-            self._delete_edit(package_name, edit_id)
+            self._discard_failed_edit(package_name, edit_id, e)
             raise PlayStoreClientError(self._upload_failure_message("bundle", e)) from e
 
     def _finish_upload_edit(self, package_name: str, edit_id: str, *, commit: bool) -> None:
@@ -5815,7 +5872,7 @@ class PlayStoreClient:
             ) from e
         except Exception as e:
             self._logger.exception("Failed to upload deobfuscation file", error=str(e))
-            self._delete_edit(package_name, edit_id)
+            self._discard_failed_edit(package_name, edit_id, e)
             raise PlayStoreClientError(self._upload_failure_message("deobfuscation file", e)) from e
 
     def upload_expansion_file(
@@ -5876,7 +5933,7 @@ class PlayStoreClient:
             ) from e
         except Exception as e:
             self._logger.exception("Failed to upload expansion file", error=str(e))
-            self._delete_edit(package_name, edit_id)
+            self._discard_failed_edit(package_name, edit_id, e)
             raise PlayStoreClientError(self._upload_failure_message("expansion file", e)) from e
 
     # =========================================================================
@@ -5899,6 +5956,7 @@ class PlayStoreClient:
             url=data.get("url"),
             sha1=data.get("sha1"),
             sha256=data.get("sha256"),
+            ai_generated_state=data.get("aiGeneratedState"),
         )
 
     def list_images(
@@ -6003,7 +6061,7 @@ class PlayStoreClient:
             raise PlayStoreClientError(f"Failed to upload image: {e.reason}") from e
         except Exception as e:
             self._logger.exception("Failed to upload image", error=str(e))
-            self._delete_edit(package_name, edit_id)
+            self._discard_failed_edit(package_name, edit_id, e)
             raise PlayStoreClientError(f"Failed to upload image: {e}") from e
 
     def delete_image(
@@ -6929,38 +6987,39 @@ class PlayStoreClient:
                 # Each signing-key entry holds several sub-lists (plus optional
                 # unprotected variants) and a single universal APK object; every
                 # sub-entry carries a "downloadId". Flatten them all.
-                list_fields: list[tuple[str, str]] = [
-                    ("generatedSplitApks", "split"),
-                    ("unprotectedGeneratedSplitApks", "split"),
-                    ("generatedStandaloneApks", "standalone"),
-                    ("unprotectedGeneratedStandaloneApks", "standalone"),
-                    ("generatedAssetPackSlices", "asset_pack_slice"),
-                    ("generatedRecoveryModules", "recovery"),
-                ]
-                for field_name, apk_type in list_fields:
-                    for sub in entry.get(field_name, []):
-                        download_id = sub.get("downloadId")
-                        if download_id:
-                            downloads.append(
-                                GeneratedApksDownload(
-                                    package_name=package_name,
-                                    version_code=version_code,
-                                    download_id=download_id,
-                                    apk_type=apk_type,
-                                )
-                            )
-
-                universal = entry.get("generatedUniversalApk") or {}
-                universal_download_id = universal.get("downloadId")
-                if universal_download_id:
-                    downloads.append(
-                        GeneratedApksDownload(
-                            package_name=package_name,
-                            version_code=version_code,
-                            download_id=universal_download_id,
-                            apk_type="universal",
-                        )
+                groups: list[tuple[str, str, list[dict[str, Any]]]] = [
+                    (field_name, apk_type, entry.get(field_name, []))
+                    for field_name, apk_type in (
+                        ("generatedSplitApks", "split"),
+                        ("unprotectedGeneratedSplitApks", "split"),
+                        ("generatedStandaloneApks", "standalone"),
+                        ("unprotectedGeneratedStandaloneApks", "standalone"),
+                        ("generatedAssetPackSlices", "asset_pack_slice"),
+                        ("generatedRecoveryModules", "recovery"),
                     )
+                ]
+                universal = entry.get("generatedUniversalApk") or {}
+                groups.append(("generatedUniversalApk", "universal", [universal]))
+                downloads.extend(
+                    GeneratedApksDownload(
+                        package_name=package_name,
+                        version_code=version_code,
+                        download_id=apk["downloadId"],
+                        apk_type=apk_type,
+                        module_name=apk.get("moduleName"),
+                        split_id=apk.get("splitId"),
+                        variant_id=apk.get("variantId"),
+                        slice_id=apk.get("sliceId"),
+                        version=apk.get("version"),
+                        recovery_id=apk.get("recoveryId"),
+                        recovery_status=apk.get("recoveryStatus"),
+                        unprotected=field_name.startswith("unprotected"),
+                        certificate_sha256=entry.get("certificateSha256Hash"),
+                    )
+                    for field_name, apk_type, apks in groups
+                    for apk in apks
+                    if apk.get("downloadId")
+                )
 
             return downloads
 
@@ -7557,17 +7616,9 @@ class PlayStoreClient:
                 service.edits().tracks().get(packageName=package_name, editId=edit_id, track=track)
             )
             releases = current.get("releases", [])
-            matching = [
-                r for r in releases if str(version_code) in map(str, r.get("versionCodes", []))
-            ]
-            if not matching:
+            release = _find_release(releases, version_code, track)
+            if release is None:
                 raise PlayStoreClientError(f"Version {version_code} is not in track {track}")
-            if len(matching) > 1:
-                raise PlayStoreClientError(
-                    f"Version {version_code} is in more than one release of track {track}. Use a "
-                    "version code that only the intended release has"
-                )
-            release = matching[0]
             notes = {n["language"]: n.get("text", "") for n in release.get("releaseNotes", [])}
             existing = {language.lower(): language for language in notes}
             notes |= {existing.get(tag.lower(), tag): text for tag, text in release_notes.items()}

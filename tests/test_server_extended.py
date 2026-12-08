@@ -320,6 +320,7 @@ class TestUpdateRolloutTool:
             rollout_percentage=50.0,
             validate_only=False,
             all_countries=False,
+            countries=(),
         )
         assert result["success"] is True
 

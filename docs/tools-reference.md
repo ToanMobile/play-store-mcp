@@ -177,7 +177,7 @@ change something need `admob-login --allow-writes`, and access that Google gives
 | [`get_one_time_product`](tools/subscriptions.md#get_one_time_product) | Get details of a specific one-time product |
 | [`list_one_time_products`](tools/subscriptions.md#list_one_time_products) | List all one-time products |
 | [`batch_get_one_time_products`](tools/subscriptions.md#batch_get_one_time_products) | Get details for multiple one-time products at once |
-| [`patch_one_time_product`](tools/subscriptions.md#patch_one_time_product) | Create or update a one-time product (write) |
+| [`patch_one_time_product`](tools/subscriptions.md#patch_one_time_product) | Update a one-time product, or create it with `allow_missing` (write) |
 | [`delete_one_time_product`](tools/subscriptions.md#delete_one_time_product) | Delete a one-time product (write) |
 | [`batch_update_one_time_products`](tools/subscriptions.md#batch_update_one_time_products) | Update multiple one-time products at once (write) |
 | [`batch_delete_one_time_products`](tools/subscriptions.md#batch_delete_one_time_products) | Delete multiple one-time products at once (write) |

@@ -403,6 +403,7 @@ def test_tool_list_images(monkeypatch):
             "url": None,
             "sha1": "s1",
             "sha256": None,
+            "ai_generated_state": None,
         }
     ]
     mc.list_images.assert_called_once_with("com.example.app", "en-US", "icon")
