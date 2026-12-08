@@ -91,8 +91,20 @@ changes are not mirrored to Play Console.
 | `bigquery_list_tables` | List tables in a BigQuery dataset (e.g. Firebase Analytics `events_YYYYMMDD`) |
 | `bigquery_get_table_schema` | Get a table's schema (field names/types) plus row/byte counts |
 | `bigquery_execute_query` | Run a read-only standard-SQL query. `max_bytes_billed` is a per-call cost guardrail, capped server-side by `PLAY_STORE_MCP_BIGQUERY_MAX_BYTES_BILLED` (default 10 GB) |
+| `bigquery_delete_rows` | Delete the rows that match a condition, e.g. leaked data. The first call shows the statements and counts, the second needs its `confirm_token`. Needs **BigQuery Data Editor** on the dataset |
 | `analytics_run_report` | Run a GA4 aggregated report (e.g. event counts by `eventName` over a date range) |
 | `analytics_run_realtime_report` | Run a GA4 realtime report (active users/events in roughly the last 30 minutes) |
+
+## Firebase Remote Config Tools
+
+They need the role **Firebase Remote Config Admin** (**Viewer** for reading only).
+
+| Tool | Description |
+|---|---|
+| `get_remote_config` | Read parameters, conditions and version, also of an older version |
+| `list_remote_config_versions` | Who published, when and why |
+| `update_remote_config` | Change values and publish. The first call has Google check them and shows old and new values; the second needs its `confirm_token` |
+| `rollback_remote_config` | Publish an older version again; needs a `confirm_token` |
 
 ## AdMob Tools
 

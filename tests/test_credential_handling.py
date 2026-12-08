@@ -28,6 +28,7 @@ from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import PlayStoreClient, PlayStoreClientError
 from play_store_mcp.crashlytics_client import CrashlyticsClient
 from play_store_mcp.credentials import load_service_account_credentials
+from play_store_mcp.remote_config_client import RemoteConfigClient
 from play_store_mcp.reporting_client import ReportingClient
 
 KEY_MARKER = "SUPERSECRETKEYMATERIAL"  # nosec B105 — test sentinel, not a credential
@@ -126,6 +127,7 @@ RESOLVERS: list[tuple[str, Any]] = [
     ("get_crashlytics_client_from_context", CrashlyticsClient),
     ("get_reporting_client_from_context", ReportingClient),
     ("get_bigquery_client_from_context", BigQueryClient),
+    ("get_remote_config_client_from_context", RemoteConfigClient),
     ("get_analytics_client_from_context", AnalyticsDataClient),
     ("get_gcs_reports_client_from_context", _GCS_REPORTS_CLIENT),
 ]
@@ -145,7 +147,14 @@ def test_resolver_uses_per_request_credentials(
         server,
         "_shared_state",
         dict.fromkeys(
-            ["client", "crashlytics_client", "reporting_client", "bigquery_client"], ambient
+            [
+                "client",
+                "crashlytics_client",
+                "reporting_client",
+                "bigquery_client",
+                "remote_config_client",
+            ],
+            ambient,
         )
         | {"analytics_client": ambient, "gcs_reports_client": ambient},
     )
@@ -171,7 +180,14 @@ def test_resolver_falls_back_to_shared_client_without_headers(
         server,
         "_shared_state",
         dict.fromkeys(
-            ["client", "crashlytics_client", "reporting_client", "bigquery_client"], ambient
+            [
+                "client",
+                "crashlytics_client",
+                "reporting_client",
+                "bigquery_client",
+                "remote_config_client",
+            ],
+            ambient,
         )
         | {"analytics_client": ambient, "gcs_reports_client": ambient},
     )
@@ -195,6 +211,7 @@ async def test_credentials_rotation_replaces_every_cached_client(
         "crashlytics_client",
         "reporting_client",
         "bigquery_client",
+        "remote_config_client",
         "analytics_client",
         "gcs_reports_client",
     ]

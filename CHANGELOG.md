@@ -36,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives only to some accounts. Linking an app to its store page, removing a mediation
   line and stopping an experiment need a `confirm_token`.
 
+### Added (fork) — Remote Config and BigQuery deletion
+- `get_remote_config`, `list_remote_config_versions`, `update_remote_config` and
+  `rollback_remote_config`. Both writes preview old and new values and need a
+  `confirm_token`. Google checks a change before the preview, and refuses it if
+  somebody published in between.
+- `bigquery_delete_rows` deletes the rows that match a condition, after a preview with
+  counts and a `confirm_token`. BigQuery has to confirm first that each statement is a
+  single `DELETE`. Queries keep the read-only scope.
+
 ### Added (fork) — release validation
 - `validate_only` for `deploy_app`, `deploy_app_multilang`, `promote_release` and
   `update_rollout`: Google checks the release (`edits.validate`), then the edit is

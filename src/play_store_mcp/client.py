@@ -674,6 +674,26 @@ def _execute_once(request: Any, *, upload_http: Any = None) -> Any:
     return {} if isinstance(answer, str) else answer
 
 
+def _send(request: Any, lock: threading.Lock, what: str, *, changes: bool) -> Any:
+    """Send ``request`` with retries; failures become PlayStoreClientError.
+
+    One that ``changes`` something is repeated only if Google refused it as one too
+    many. Without a clear answer the error says that it may have been applied.
+    """
+
+    def send() -> Any:
+        with lock:
+            return _execute_once(request)
+
+    try:
+        return _run_with_backoff(send, retry_server_errors=not changes)
+    except (HttpError, *_NETWORK_ERRORS) as e:
+        if changes and _outcome_unknown(e):
+            raise _UnknownOutcomeError(e) from e
+        detail = _http_error_detail(e) if isinstance(e, HttpError) else _failure_reason(e)
+        raise PlayStoreClientError(f"Failed to {what}: {detail}") from e
+
+
 def _pages_in_budget(max_pages: int) -> Iterator[int]:
     """Page indexes up to ``max_pages``, ending early once the time budget is spent."""
     deadline = time.monotonic() + PAGING_BUDGET_SECONDS

@@ -591,6 +591,12 @@ WRITE_TOOLS = [
         },
     ),
     ("admob_stop_mediation_experiment", {"mediation_group_id": "1", "keep": "A"}),
+    (
+        "bigquery_delete_rows",
+        {"project_id": "p", "dataset_id": "d", "table_ids": ["t"], "where": "TRUE"},
+    ),
+    ("update_remote_config", {"project_id": "p", "changes": []}),
+    ("rollback_remote_config", {"project_id": "p", "version": 1}),
 ]
 
 
@@ -600,6 +606,8 @@ def test_write_tool_blocked_in_read_only(monkeypatch, tool_name, kwargs):
     mock_ctx = MagicMock()  # get_client_from_context must NOT be called
     monkeypatch.setattr(server, "get_client_from_context", mock_ctx)
     monkeypatch.setattr(server, "get_admob_client_from_context", mock_ctx)
+    monkeypatch.setattr(server, "get_bigquery_client_from_context", mock_ctx)
+    monkeypatch.setattr(server, "get_remote_config_client_from_context", mock_ctx)
 
     result = getattr(server, tool_name)(**kwargs)
 

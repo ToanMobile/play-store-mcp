@@ -508,6 +508,28 @@ guessed. Downloads are capped at 100 MB per file and 256 MB per call
 (downloaded plus decompressed); earnings/sales are never totalled from a
 partial set of files.
 
+### Firebase Remote Config
+
+| Tool | Description |
+| --- | --- |
+| `get_remote_config` | Read parameters, conditions and version, also of an older version |
+| `list_remote_config_versions` | Who published, when and why |
+| `update_remote_config` | Change values and publish them; needs a `confirm_token` |
+| `rollback_remote_config` | Publish an older version again; needs a `confirm_token` |
+
+Enable the **Firebase Remote Config API** and grant the service account
+**Firebase Remote Config Admin** (`roles/cloudconfig.admin`), or
+**Viewer** for reading only. A change keeps everything that is not named, and is
+refused if somebody published in between.
+
+### Deleting BigQuery rows
+
+`bigquery_delete_rows` removes rows that match a condition, for example events with
+leaked data. It needs **BigQuery Data Editor** on the dataset. The first call shows
+the statements and how many rows match; only a second call with its `confirm_token`
+deletes. BigQuery can restore the rows for up to 7 days, and Google keeps them 7 more.
+All other BigQuery tools only read.
+
 ### AdMob
 
 | Tool | Description |
@@ -580,7 +602,7 @@ connections. Requests that bring their own credentials cannot use these tools.
 | `PLAY_STORE_MCP_ALLOW_WRITES` | `1` enables the tools that change data (CLI: `--allow-writes`) | No (default: off) |
 | `PLAY_STORE_MCP_READ_ONLY` | Keeps writes disabled whatever else is set (CLI: `--read-only`) | No |
 | `PLAY_STORE_MCP_UPLOAD_DIR` | Directory upload tools may read files from (APK/AAB/images/mapping/expansion). **Required for uploads over an HTTP transport** — otherwise a remote caller could make the server read and send any local file; unset under `stdio` means unrestricted | No for `stdio`; required for uploads over HTTP |
-| `PLAY_STORE_MCP_BIGQUERY_MAX_BYTES_BILLED` | Server-side ceiling for `bigquery_execute_query`'s `max_bytes_billed` (the per-call value is caller-controlled) | No (default: 10000000000 = 10 GB) |
+| `PLAY_STORE_MCP_BIGQUERY_MAX_BYTES_BILLED` | Server-side ceiling for `max_bytes_billed` of `bigquery_execute_query` and `bigquery_delete_rows` (the per-call value is caller-controlled) | No (default: 10000000000 = 10 GB) |
 | `PLAY_STORE_MCP_HTTP_TIMEOUT` | Socket read timeout, in seconds, for ordinary Play API calls | No (default: 120) |
 | `PLAY_STORE_MCP_UPLOAD_TIMEOUT` | Socket read timeout, in seconds, for artifact uploads (APK, AAB, mapping, expansion, internal app sharing). Play can take many minutes to answer a large upload; when the client gives up first the real HTTP status is lost and the failure looks like a network fault | No (default: 1200) |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (path-traversal / arbitrary-write protection). Downloads are always confined; defaults to the working directory when unset | No (defaults to cwd); **recommended** for network/hosted deployments — the server warns if unset |

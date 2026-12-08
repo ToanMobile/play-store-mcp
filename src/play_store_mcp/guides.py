@@ -26,6 +26,7 @@ API, only in the monthly bulk reports: run `check_reports_access`, then `get_sta
 `get_financial_report`.
 - Ad revenue, impressions, eCPM and mediation: `admob_report`. Needs the operator's own AdMob \
 sign-in. Earnings are estimates.
+- Feature switches and values that the app fetches: `get_remote_config`.
 - Other developers' apps: `get_public_listing`, `list_public_developer_apps` and \
 `browse_public_category` read public store pages. They are off unless the operator enabled them. \
 Search results, keyword ranks and top charts are not available.

@@ -38,6 +38,7 @@ from play_store_mcp import (
     failure_log,
     guides,
     public_store,
+    remote_config_client,
 )
 from play_store_mcp._version import __version__
 from play_store_mcp.admob_client import AdmobClient
@@ -59,6 +60,7 @@ from play_store_mcp.default_package import (
     default_package,
 )
 from play_store_mcp.gcs_reports_client import BUCKET_ENV, GcsReportsClient, listing_warning
+from play_store_mcp.remote_config_client import RemoteConfigClient
 from play_store_mcp.reporting_client import (
     DEFAULT_MAX_ROWS,
     METRIC_SETS,
@@ -66,7 +68,7 @@ from play_store_mcp.reporting_client import (
     ReportingClient,
     _parse_reporting_rows,
 )
-from play_store_mcp.text_safety import UNTRUSTED_CONTENT_NOTE
+from play_store_mcp.text_safety import UNTRUSTED_CONTENT_NOTE, clean_json
 
 # Configure structured logging to stderr (stdout is reserved for MCP JSON-RPC)
 log_level = os.environ.get("PLAY_STORE_MCP_LOG_LEVEL", "INFO")
@@ -220,6 +222,19 @@ def get_bigquery_client_from_context() -> BigQueryClient:
     return bigquery_client
 
 
+def get_remote_config_client_from_context() -> RemoteConfigClient:
+    """Resolve a RemoteConfigClient for the current request, like the other clients."""
+    per_request = _credentials_from_request_headers()
+    if per_request is not None:
+        return RemoteConfigClient(credentials_json=per_request)
+
+    client: RemoteConfigClient | None = _shared_state.get("remote_config_client")
+    if client is None:
+        client = RemoteConfigClient()
+        _shared_state["remote_config_client"] = client
+    return client
+
+
 def get_analytics_client_from_context() -> AnalyticsDataClient:
     """Resolve an AnalyticsDataClient (GA4 aggregated reports) for the current request.
 
@@ -293,6 +308,7 @@ class AppState(TypedDict):
     reporting_client: ReportingClient | None
     crashlytics_client: CrashlyticsClient | None
     bigquery_client: BigQueryClient | None
+    remote_config_client: RemoteConfigClient | None
     analytics_client: AnalyticsDataClient | None
     gcs_reports_client: GcsReportsClient | None
     admob_client: AdmobClient | None
@@ -308,6 +324,7 @@ _shared_state: AppState = {
     "reporting_client": None,
     "crashlytics_client": None,
     "bigquery_client": None,
+    "remote_config_client": None,
     "analytics_client": None,
     "gcs_reports_client": None,
     "admob_client": None,
@@ -363,6 +380,18 @@ def _bigquery_max_bytes_cap() -> int:
         return int(raw) if raw else _DEFAULT_BIGQUERY_MAX_BYTES_CAP
     except ValueError:
         return _DEFAULT_BIGQUERY_MAX_BYTES_CAP
+
+
+def _bigquery_bytes_error(max_bytes_billed: int) -> dict[str, Any] | None:
+    cap = _bigquery_max_bytes_cap()
+    if max_bytes_billed <= 0 or max_bytes_billed > cap:
+        return {
+            "error": (
+                f"max_bytes_billed must be between 1 and {cap} bytes "
+                "(operator cap: PLAY_STORE_MCP_BIGQUERY_MAX_BYTES_BILLED)"
+            )
+        }
+    return None
 
 
 def _validate_rollout(pct: float) -> str | None:
@@ -5512,14 +5541,8 @@ def bigquery_execute_query(
         max_results: Max rows to return (default 100)
         max_bytes_billed: Cost guardrail in bytes (default 1 GB)
     """
-    cap = _bigquery_max_bytes_cap()
-    if max_bytes_billed <= 0 or max_bytes_billed > cap:
-        return {
-            "error": (
-                f"max_bytes_billed must be between 1 and {cap} bytes "
-                "(operator cap: PLAY_STORE_MCP_BIGQUERY_MAX_BYTES_BILLED)"
-            )
-        }
+    if error := _bigquery_bytes_error(max_bytes_billed):
+        return error
     client = get_bigquery_client_from_context()
     raw = client.execute_query(project_id, query, max_results, max_bytes_billed)
     fields = [f["name"] for f in raw.get("schema", {}).get("fields", [])]
@@ -5534,6 +5557,189 @@ def bigquery_execute_query(
         "jobComplete": raw.get("jobComplete"),
         "rows": rows,
     }
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def bigquery_delete_rows(
+    project_id: str,
+    dataset_id: str,
+    table_ids: list[str],
+    where: str,
+    max_bytes_billed: int = 1_000_000_000,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Delete the rows of BigQuery tables that match a condition. Two calls are needed.
+
+    The first call changes nothing: it returns the statements, how many rows of each
+    table match, and a confirm_token. Show them to the user, and call again with the
+    token only if the user agrees. Find the tables with bigquery_execute_query first:
+    a deletion cannot use a wildcard such as events_*. Rows that are still being
+    streamed in (events_intraday_*) cannot be deleted.
+
+    Each table is a statement of its own; after a failure the rest is not tried.
+    BigQuery can restore deleted rows for 2 to 7 days (time travel, 7 by default)
+    and Google keeps them 7 more days, so a leaked secret must still be revoked.
+
+    Args:
+        project_id: GCP project id
+        dataset_id: Dataset, e.g. "analytics_123"
+        table_ids: 1-50 tables, e.g. ["events_20260701", "events_20260702"]
+        where: Condition in standard SQL without the word WHERE, e.g.
+            "event_name = 'x' AND app_info.version = '1.0'"
+        max_bytes_billed: Cost guardrail in bytes for each step: the count, and all
+            deletions together (default 1 GB)
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("bigquery_delete_rows"):
+        return blocked
+    if error := _bigquery_bytes_error(max_bytes_billed):
+        return error
+
+    def _delete() -> dict[str, Any]:
+        client = get_bigquery_client_from_context()
+        plan = client.plan_deletion(project_id, dataset_id, table_ids, where, max_bytes_billed)
+        if not plan["matching_rows"]:
+            return {"error": "No row matches, so there is nothing to delete", "plan": plan}
+        pending = _confirm("bigquery_delete_rows", plan, confirm_token, lambda: plan)
+        if pending is not None:
+            return pending
+        return client.run_deletion(project_id, plan, max_bytes_billed)
+
+    return _report_errors(_delete)
+
+
+# =============================================================================
+# Firebase Remote Config
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_remote_config(
+    project_id: str, keys: list[str] | None = None, version: int | None = None
+) -> dict[str, Any]:
+    """Read the Firebase Remote Config that apps fetch: parameters and conditions.
+
+    Args:
+        project_id: Firebase project id
+        keys: Only these parameters (default: all)
+        version: An older version (`list_remote_config_versions`; default: the published one)
+
+    Returns:
+        parameters by key with defaultValue, conditionalValues and valueType;
+        missing_keys; conditions in order of priority; version
+    """
+
+    def _get() -> dict[str, Any]:
+        template = get_remote_config_client_from_context().get(project_id, version).content
+        found = remote_config_client.parameters(template)
+        wanted = list(found) if keys is None else keys
+        return {
+            "parameters": clean_json({key: found[key] for key in wanted if key in found}),
+            "missing_keys": [key for key in wanted if key not in found],
+            "conditions": clean_json(template.get("conditions", [])),
+            "version": clean_json(template.get("version", {})),
+        }
+
+    return _report_errors(_get)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_remote_config_versions(project_id: str, max_results: int = 10) -> dict[str, Any]:
+    """List who published the Firebase Remote Config, when and why, newest first.
+
+    Args:
+        project_id: Firebase project id
+        max_results: 1-300 (default 10); `truncated` says if there are more
+    """
+    return _report_errors(
+        lambda: get_remote_config_client_from_context().list_versions(project_id, max_results)
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def update_remote_config(
+    project_id: str,
+    changes: list[remote_config_client.ParameterChange],
+    description: str | None = None,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Change Firebase Remote Config values and publish them. Two calls are needed.
+
+    The first call publishes nothing: Google checks the new config, and the result
+    has the old and new values and a confirm_token. Show them to the user, and call
+    again with the token only if the user agrees. Apps of all users get the values
+    with their next fetch. Everything that is not named stays as it is. If somebody
+    publishes in between, nothing is changed. `rollback_remote_config` undoes it.
+
+    Args:
+        project_id: Firebase project id
+        changes: The parameters and their new values. An unknown key creates a
+            parameter; the preview then has `new_parameter: true`.
+        description: Why, for the version history
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("update_remote_config"):
+        return blocked
+
+    def _update() -> dict[str, Any]:
+        client = get_remote_config_client_from_context()
+        current = client.get(project_id)
+        content, summary = remote_config_client.changed_template(current.content, changes)
+        template = remote_config_client.Template(current.etag, content)
+        if confirm_token is None:
+            client.publish(project_id, template, description, validate_only=True)
+        preview = {"project_id": project_id, "changes": clean_json(summary)}
+        pending = _confirm(
+            "update_remote_config",
+            {"etag": current.etag, "content": content, "description": description, **preview},
+            confirm_token,
+            lambda: preview,
+        )
+        if pending is not None:
+            return pending
+        version = client.publish(project_id, template, description)
+        return {"success": True, **preview, "version": version}
+
+    return _report_errors(_update)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def rollback_remote_config(
+    project_id: str, version: int, confirm_token: str | None = None
+) -> dict[str, Any]:
+    """Publish an older version of the Firebase Remote Config again. Two calls are needed.
+
+    The first call changes nothing: it returns every value that would change and a
+    confirm_token. This undoes all changes since that version, not only the last one.
+    Call again with the token only if the user agrees.
+
+    Args:
+        project_id: Firebase project id
+        version: Version number from `list_remote_config_versions`
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("rollback_remote_config"):
+        return blocked
+
+    def _rollback() -> dict[str, Any]:
+        client = get_remote_config_client_from_context()
+        current = client.get(project_id)
+        target = client.get(project_id, version).content
+        changes = remote_config_client.differences(current.content, target)
+        if not changes["parameters"] and not changes["conditions_change"]:
+            return {"error": f"Version {version} has the same content. Nothing was changed."}
+        preview = {"project_id": project_id, "version": version, **clean_json(changes)}
+        pending = _confirm(
+            "rollback_remote_config",
+            {"etag": current.etag, **preview},
+            confirm_token,
+            lambda: preview,
+        )
+        if pending is not None:
+            return pending
+        return {"success": True, "version": client.rollback(project_id, version)}
+
+    return _report_errors(_rollback)
 
 
 # =============================================================================
@@ -5968,7 +6174,7 @@ def admob_stop_mediation_experiment(
 
 
 def _report_errors(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    """Run a bulk-report or AdMob call; setup, permission and input problems come back
+    """Run a call; setup, permission and input problems come back
     as {"error": ...} with the actionable message, not as a tool failure."""
     try:
         return call()
@@ -6440,6 +6646,7 @@ async def update_credentials(request: Request) -> JSONResponse:
         _shared_state["crashlytics_client"] = CrashlyticsClient(credentials_json=rotated)
         _shared_state["reporting_client"] = ReportingClient(credentials_json=rotated)
         _shared_state["bigquery_client"] = BigQueryClient(credentials_json=rotated)
+        _shared_state["remote_config_client"] = RemoteConfigClient(credentials_json=rotated)
         _shared_state["analytics_client"] = AnalyticsDataClient(credentials_json=rotated)
         _shared_state["gcs_reports_client"] = GcsReportsClient(credentials_json=rotated)
         _shared_state["credentials_updated"] = True
