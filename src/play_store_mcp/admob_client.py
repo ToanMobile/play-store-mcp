@@ -1,7 +1,7 @@
-"""AdMob API client (read-only: accounts, inventory, mediation setup, reports).
+"""AdMob API client: accounts, inventory, mediation setup and reports.
 
-Uses the v1 API, and v1beta for what v1 lacks. Methods that create or change
-anything are not called, and the sign-in (``admob_auth``) has no scope for them.
+Uses the v1 API, and v1beta for what v1 lacks. ``admob_writes`` builds the requests
+that change something; they need a sign-in with write access.
 """
 
 from __future__ import annotations
@@ -9,9 +9,10 @@ from __future__ import annotations
 import re
 import threading
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import google.auth.exceptions
+import google_auth_httplib2
 import structlog
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -19,13 +20,22 @@ from googleapiclient.errors import HttpError
 from play_store_mcp import admob_auth
 from play_store_mcp.client import (
     _NETWORK_ERRORS,
+    DEFAULT_HTTP_TIMEOUT,
+    HTTP_TIMEOUT_ENV,
     PlayStoreClientError,
     _execute_once,
     _http_error_detail,
+    _new_http,
+    _outcome_unknown,
     _pages_in_budget,
     _run_with_backoff,
+    _timeout_from_env,
+    _UnknownOutcomeError,
 )
 from play_store_mcp.text_safety import clean_json
+
+if TYPE_CHECKING:
+    from play_store_mcp.admob_writes import Write
 
 logger = structlog.get_logger(__name__)
 
@@ -34,6 +44,10 @@ MAX_ROWS = 10_000
 _MAX_PAGES = 20
 _MICROS = 1_000_000
 _TIME_DIMENSIONS = ("DATE", "WEEK", "MONTH")
+_LIMITED_ACCESS = (
+    ". Google opens the AdMob methods that change something only to some accounts; ask your "
+    "AdMob account manager for access."
+)
 
 
 class Resource(NamedTuple):
@@ -240,24 +254,27 @@ class AdmobClient:
                 self._services.clear()
                 self._signed_in = current
             if version not in self._services:
-                self._services[version] = build(
-                    "admob",
-                    version,
-                    credentials=admob_auth.load_credentials(),
-                    cache_discovery=False,
+                # _new_http does not repeat a write whose answer was lost.
+                http = google_auth_httplib2.AuthorizedHttp(
+                    admob_auth.load_credentials(),
+                    http=_new_http(_timeout_from_env(HTTP_TIMEOUT_ENV, DEFAULT_HTTP_TIMEOUT)),
                 )
+                self._services[version] = build("admob", version, http=http, cache_discovery=False)
             return self._services[version]
 
-    def _execute(self, request: Any, what: str) -> Any:
+    def _execute(self, request: Any, what: str, *, write: bool = False) -> Any:
         def send() -> Any:
             with self._lock:
                 return _execute_once(request)
 
         try:
-            # Every call only reads, the POSTs that generate reports too.
-            return _run_with_backoff(send, retry_server_errors=True)
+            # The POSTs that generate reports only read, so they can be repeated.
+            return _run_with_backoff(send, retry_server_errors=not write)
         except HttpError as e:
-            raise PlayStoreClientError(f"Failed to {what}: {_http_error_detail(e)}") from e
+            if write and _outcome_unknown(e):
+                raise _UnknownOutcomeError(e) from e
+            hint = _LIMITED_ACCESS if write and int(e.resp.status) == 403 else ""
+            raise PlayStoreClientError(f"Failed to {what}: {_http_error_detail(e)}{hint}") from e
         except google.auth.exceptions.RefreshError as e:
             if e.retryable:
                 raise PlayStoreClientError(
@@ -269,6 +286,8 @@ class AdmobClient:
                 "only 7 days."
             ) from e
         except _NETWORK_ERRORS as e:
+            if write and _outcome_unknown(e):
+                raise _UnknownOutcomeError(e) from e
             raise PlayStoreClientError(f"Failed to {what}: no answer ({type(e).__name__})") from e
 
     def _pages(
@@ -295,7 +314,7 @@ class AdmobClient:
         )
         return {"accounts": accounts, "truncated": truncated}
 
-    def _account(self, account_id: str | None) -> str:
+    def account_name(self, account_id: str | None) -> str:
         """``accounts/<id>``: the given account, else the user's only one."""
         if account_id is None:
             found = self.list_accounts()["accounts"]
@@ -309,6 +328,24 @@ class AdmobClient:
         if not re.fullmatch(r"pub-[0-9]+", account_id):
             raise PlayStoreClientError("account_id must look like pub-1234567890123456")
         return f"accounts/{account_id}"
+
+    def check_write_access(self) -> None:
+        """Raise unless the stored sign-in includes write access."""
+        if not admob_auth.allows_writes():
+            raise PlayStoreClientError(
+                "The AdMob sign-in can only read. The person who runs this server can sign in "
+                f"again with '{admob_auth.LOGIN_COMMAND} --allow-writes'."
+            )
+
+    def apply(self, write: Write) -> dict[str, Any]:
+        """Send a request of ``admob_writes``. It is not repeated if its outcome is unclear."""
+        self.check_write_access()
+        collection = self._service("v1beta").accounts()
+        for name in write.collection:
+            collection = getattr(collection, name)()
+        request = getattr(collection, write.method)(**write.arguments)
+        result: dict[str, Any] = clean_json(self._execute(request, write.what, write=True))
+        return result
 
     def list_resources(
         self,
@@ -340,7 +377,7 @@ class AdmobClient:
             account_id = match[1] or account_id
             suffix = f"/{resource.parent}/{match[2]}"
         service = self._service(resource.version)
-        parent = self._account(account_id) + suffix
+        parent = self.account_name(account_id) + suffix
         collection = service.accounts()
         for name in resource.path:
             collection = getattr(collection, name)()
@@ -400,7 +437,7 @@ class AdmobClient:
             raise PlayStoreClientError(f"The {kind} report has no filters, sort_by or currency")
 
         service = self._service(spec.version)
-        parent = self._account(account_id)
+        parent = self.account_name(account_id)
         generator = getattr(service.accounts(), spec.method)()
         what = f"generate the AdMob {kind} report"
         answer = self._execute(generator.generate(parent=parent, body={"reportSpec": body}), what)

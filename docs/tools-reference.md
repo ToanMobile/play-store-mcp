@@ -96,13 +96,21 @@ changes are not mirrored to Play Console.
 
 ## AdMob Tools
 
-Read-only. They need `play-store-mcp admob-login` once, not the service account.
+They need `play-store-mcp admob-login` once, not the service account. The tools that create or
+change something need `admob-login --allow-writes`, and access that Google gives only to some accounts.
 
 | Tool | Description |
 |---|---|
 | `admob_list_accounts` | List the signed-in user's AdMob accounts, with currency and time zone |
 | `admob_list_resources` | List apps, ad units, ad sources, mediation groups, adapters or ad unit mappings |
 | `admob_report` | Network, mediation or campaign report: estimated earnings, impressions, eCPM, rates |
+| `admob_create_app` | Add an app; linking it to its store page needs a `confirm_token` |
+| `admob_create_ad_unit` | Create an ad unit, with a reward for rewarded ads |
+| `admob_create_ad_unit_mappings` | Connect ad units to the units of other ad networks, up to 100 at once |
+| `admob_create_mediation_group` | Create a mediation group with its ad sources |
+| `admob_update_mediation_group` | Change eCPM, state, ad sources or ad units of a group; removing a line needs a `confirm_token` |
+| `admob_create_mediation_experiment` | Start an A/B test of a mediation group |
+| `admob_stop_mediation_experiment` | End the A/B test and keep one variant; needs a `confirm_token` |
 
 ## Subscription Tools
 

@@ -99,6 +99,8 @@ Create an OAuth client of type **Desktop app** (the README's AdMob section has t
 play-store-mcp admob-login /path/to/client.json
 ```
 
+This gives read access. Add `--allow-writes` to create and change ad units and mediation groups too.
+
 ## Verify Setup
 
 ```bash

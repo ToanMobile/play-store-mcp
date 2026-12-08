@@ -2,7 +2,8 @@
 
 The AdMob API documents only a user's OAuth consent, not service accounts, so it
 cannot share the credentials of the other clients. The sign-in is Google's flow
-for desktop apps (browser, loopback redirect, PKCE) and asks for read access only.
+for desktop apps (browser, loopback redirect, PKCE). It asks for read access, and for
+write access only with ``--allow-writes``.
 
 The token file holds a refresh token and the OAuth client's id and secret. It is
 created with mode 0600. Nothing here prints or logs any of its content.
@@ -29,6 +30,8 @@ from requests.adapters import HTTPAdapter
 from play_store_mcp.errors import PlayStoreClientError
 
 ADMOB_SCOPES = ["https://www.googleapis.com/auth/admob.readonly"]
+# From the reference pages of the v1beta methods; the discovery document omits it.
+ADMOB_WRITE_SCOPE = "https://www.googleapis.com/auth/admob.monetization"
 SIGN_IN_FILE_ENV = "PLAY_STORE_MCP_ADMOB_TOKEN_FILE"
 LOGIN_COMMAND = "play-store-mcp admob-login CLIENT_FILE"
 LOGIN_TIMEOUT_S = 300
@@ -80,8 +83,12 @@ def is_configured() -> bool:
     return bool(os.environ.get(SIGN_IN_FILE_ENV, "").strip()) or file_version() is not None
 
 
-def load_credentials() -> Credentials:
-    """The stored sign-in. Its access token is fetched with the first request."""
+def _scopes(*, writes: bool) -> list[str]:
+    return [*ADMOB_SCOPES, ADMOB_WRITE_SCOPE] if writes else list(ADMOB_SCOPES)
+
+
+def _read_sign_in() -> dict[str, Any]:
+    """The checked content of the token file."""
     path = token_path()
     try:
         path.stat()
@@ -97,10 +104,28 @@ def load_credentials() -> Credentials:
         raise PlayStoreClientError(
             f"The AdMob token file {path} is incomplete. Run '{LOGIN_COMMAND}' again."
         )
+    return info
+
+
+def _includes_writes(info: dict[str, Any]) -> bool:
+    # A file from before write access existed has no scopes: it can only read.
+    scopes = info.get("scopes")
+    return isinstance(scopes, list) and ADMOB_WRITE_SCOPE in scopes
+
+
+def allows_writes() -> bool:
+    """Whether the stored sign-in includes write access."""
+    return _includes_writes(_read_sign_in())
+
+
+def load_credentials() -> Credentials:
+    """The stored sign-in. Its access token is fetched with the first request."""
+    info = _read_sign_in()
     return cast(
         "Credentials",
         Credentials.from_authorized_user_info(
-            {name: info[name] for name in _TOKEN_FIELDS}, scopes=ADMOB_SCOPES
+            {name: info[name] for name in _TOKEN_FIELDS},
+            scopes=_scopes(writes=_includes_writes(info)),
         ),
     )
 
@@ -125,10 +150,11 @@ def _client_config(path: Path) -> dict[str, Any]:
     return {"installed": client}
 
 
-def _save(credentials: Credentials) -> Path:
+def _save(credentials: Credentials, scopes: list[str]) -> Path:
     path = token_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    content = json.dumps({name: getattr(credentials, name) for name in _TOKEN_FIELDS})
+    fields: dict[str, Any] = {name: getattr(credentials, name) for name in _TOKEN_FIELDS}
+    content = json.dumps(fields | {"scopes": scopes})
     handle, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)  # mode 0600
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as file:
@@ -148,9 +174,10 @@ class _TimeoutAdapter(HTTPAdapter):
         return super().send(*args, **{**kwargs, "timeout": REQUEST_TIMEOUT_S})
 
 
-def login(client_file: Path, *, open_browser: bool = True) -> Path:
+def login(client_file: Path, *, open_browser: bool = True, writes: bool = False) -> Path:
     """Run the sign-in and store its refresh token; returns the token file."""
-    flow = InstalledAppFlow.from_client_config(_client_config(client_file), scopes=ADMOB_SCOPES)
+    scopes = _scopes(writes=writes)
+    flow = InstalledAppFlow.from_client_config(_client_config(client_file), scopes=scopes)
     flow.oauth2session.mount("https://", _TimeoutAdapter())
     try:
         credentials = flow.run_local_server(
@@ -177,7 +204,7 @@ def login(client_file: Path, *, open_browser: bool = True) -> Path:
     if not credentials.refresh_token:
         raise PlayStoreClientError("Google returned no refresh token; sign in again")
     try:
-        return _save(credentials)
+        return _save(credentials, scopes)
     except OSError as e:
         raise PlayStoreClientError(
             f"Cannot write the AdMob token file {token_path()}: {type(e).__name__}"
@@ -188,7 +215,7 @@ def main(argv: list[str]) -> int:
     """Run ``admob-login``; returns the process exit code."""
     parser = argparse.ArgumentParser(
         prog="play-store-mcp admob-login",
-        description="Sign in to AdMob (read access) and store the sign-in for the AdMob tools.",
+        description="Sign in to AdMob and store the sign-in for the AdMob tools.",
     )
     parser.add_argument(
         "client_file",
@@ -198,17 +225,23 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--no-browser", action="store_true", help="Only print the address to open on this machine"
     )
+    parser.add_argument(
+        "--allow-writes",
+        action="store_true",
+        help="Also ask for access to create and change ad units and mediation (default: read only)",
+    )
     args = parser.parse_args(argv)
     try:
-        path = login(args.client_file, open_browser=not args.no_browser)
+        path = login(args.client_file, open_browser=not args.no_browser, writes=args.allow_writes)
     except PlayStoreClientError as e:
         sys.stderr.write(f"admob-login: {e}\n")
         return 1
     except KeyboardInterrupt:
         sys.stderr.write("admob-login: cancelled\n")
         return 130
+    access = "read and write" if args.allow_writes else "read"
     sys.stdout.write(
-        f"Signed in. Saved to {path} (private to your user).\n"
+        f"Signed in with {access} access. Saved to {path} (private to your user).\n"
         "Run 'play-store-mcp doctor' to check the access.\n"
     )
     return 0

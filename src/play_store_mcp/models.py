@@ -73,6 +73,7 @@ class DeploymentResult(OperationResult):
     package_name: str = Field(..., description=_DESC_PACKAGE_NAME)
     track: str = Field(..., description="Target track")
     version_code: int | None = Field(None, description="Deployed version code")
+    validated_only: bool = Field(False, description="Only checked by Google, not published")
 
 
 class AppDetails(BaseModel):

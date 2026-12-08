@@ -26,9 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (fork) — AdMob
 - `admob_list_accounts`, `admob_list_resources` and `admob_report` read ad revenue,
-  inventory and mediation setup. Methods that change AdMob are not included.
+  inventory and mediation setup.
 - `play-store-mcp admob-login CLIENT_FILE` signs in once with read access, because
   the AdMob API does not use service accounts. `doctor` checks that sign-in.
+- `admob_create_app`, `admob_create_ad_unit`, `admob_create_ad_unit_mappings`,
+  `admob_create_mediation_group`, `admob_update_mediation_group`,
+  `admob_create_mediation_experiment` and `admob_stop_mediation_experiment`. They need
+  `admob-login --allow-writes`, writes allowed on the server, and access that Google
+  gives only to some accounts. Linking an app to its store page, removing a mediation
+  line and stopping an experiment need a `confirm_token`.
+
+### Added (fork) — release validation
+- `validate_only` for `deploy_app`, `deploy_app_multilang`, `promote_release` and
+  `update_rollout`: Google checks the release (`edits.validate`), then the edit is
+  discarded. The result has `validated_only: true`.
 
 ### Added (fork) — Claude Desktop bundle
 - `packaging/mcpb/build.py` packs the macOS binary into a `.mcpb` bundle that asks

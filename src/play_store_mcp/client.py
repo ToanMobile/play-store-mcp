@@ -1113,6 +1113,35 @@ class PlayStoreClient:
             raise _UnknownOutcomeError(e) from e
         self._logger.debug("Committed edit", package_name=package_name, edit_id=edit_id)
 
+    def _finish_release(
+        self, edit_id: str, result: DeploymentResult, *, validate_only: bool
+    ) -> DeploymentResult:
+        """Commit the edit, or only have Google check it and then discard it.
+
+        Returns ``result``, which describes the committed release.
+        """
+        package_name = result.package_name
+        if not validate_only:
+            self._commit_edit(package_name, edit_id)
+            return result
+        service = self._get_service()
+        # A POST, but it changes nothing.
+        self._execute(
+            service.edits().validate(packageName=package_name, editId=edit_id),
+            retry_ambiguous=True,
+        )
+        self._delete_edit(package_name, edit_id)
+        return result.model_copy(
+            update={
+                "edit_id": None,
+                "validated_only": True,
+                "message": (
+                    f"Validation only: Google accepted version {result.version_code} for "
+                    f"{result.track}. The edit was discarded, so nothing was published."
+                ),
+            }
+        )
+
     def _change_in_edit(
         self, package_name: str, change: Callable[[AndroidPublisherResource, str], _ChangeT]
     ) -> _ChangeT:
@@ -1300,6 +1329,8 @@ class PlayStoreClient:
         release_notes: str | dict[str, str] | None = None,
         release_notes_language: str = "en-US",
         rollout_percentage: float = 100.0,
+        *,
+        validate_only: bool = False,
     ) -> DeploymentResult:
         """Deploy an APK or AAB to a track.
 
@@ -1311,6 +1342,7 @@ class PlayStoreClient:
                           dict mapping language codes to release notes for multiple languages.
             release_notes_language: Language code for release notes (used only if release_notes is a string).
             rollout_percentage: Rollout percentage (0-100).
+            validate_only: Have Google check the release, then discard it.
 
         Returns:
             Deployment result.
@@ -1380,10 +1412,7 @@ class PlayStoreClient:
                 )
             )
 
-            # Commit
-            self._commit_edit(package_name, edit_id)
-
-            return DeploymentResult(
+            result = DeploymentResult(
                 success=True,
                 edit_id=edit_id,
                 package_name=package_name,
@@ -1391,6 +1420,7 @@ class PlayStoreClient:
                 version_code=uploaded_version_code,
                 message=f"Successfully deployed version {uploaded_version_code} to {track}",
             )
+            return self._finish_release(edit_id, result, validate_only=validate_only)
 
         except Exception as e:
             return self._fail_result(
@@ -1409,6 +1439,8 @@ class PlayStoreClient:
         to_track: str,
         version_code: int,
         rollout_percentage: float = 100.0,
+        *,
+        validate_only: bool = False,
     ) -> DeploymentResult:
         """Promote a release from one track to another.
 
@@ -1418,6 +1450,7 @@ class PlayStoreClient:
             to_track: Destination track.
             version_code: Version code to promote.
             rollout_percentage: Rollout percentage for the target track.
+            validate_only: Have Google check the release, then discard it.
 
         Returns:
             Deployment result.
@@ -1485,9 +1518,7 @@ class PlayStoreClient:
                 )
             )
 
-            self._commit_edit(package_name, edit_id)
-
-            return DeploymentResult(
+            result = DeploymentResult(
                 success=True,
                 edit_id=edit_id,
                 package_name=package_name,
@@ -1495,6 +1526,7 @@ class PlayStoreClient:
                 version_code=version_code,
                 message=f"Successfully promoted version {version_code} from {from_track} to {to_track}",
             )
+            return self._finish_release(edit_id, result, validate_only=validate_only)
 
         except Exception as e:
             return self._fail_result(
@@ -1596,6 +1628,8 @@ class PlayStoreClient:
         track: str,
         version_code: int,
         rollout_percentage: float,
+        *,
+        validate_only: bool = False,
     ) -> DeploymentResult:
         """Update the rollout percentage for a staged release.
 
@@ -1604,6 +1638,7 @@ class PlayStoreClient:
             track: Track with the staged release.
             version_code: Version code to update.
             rollout_percentage: New rollout percentage (0-100).
+            validate_only: Have Google check the release, then discard it.
 
         Returns:
             Deployment result.
@@ -1664,9 +1699,7 @@ class PlayStoreClient:
                 )
             )
 
-            self._commit_edit(package_name, edit_id)
-
-            return DeploymentResult(
+            result = DeploymentResult(
                 success=True,
                 edit_id=edit_id,
                 package_name=package_name,
@@ -1674,6 +1707,7 @@ class PlayStoreClient:
                 version_code=version_code,
                 message=f"Successfully updated rollout to {rollout_percentage}% for version {version_code}",
             )
+            return self._finish_release(edit_id, result, validate_only=validate_only)
 
         except Exception as e:
             return self._fail_result(

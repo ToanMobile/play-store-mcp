@@ -338,6 +338,9 @@ Add to `.kiro/settings/mcp.json`:
 | `list_track_releases` | A track's releases with lifecycle state (DRAFT … PUBLISHED), no edit needed |
 | `get_country_availability` | Countries/regions a track is available in |
 
+`deploy_app`, `deploy_app_multilang`, `promote_release` and `update_rollout` take
+`validate_only=true`: Google checks the release, then it is discarded and nothing is published.
+
 ### Store Listings Tools
 
 | Tool | Description |
@@ -505,13 +508,20 @@ guessed. Downloads are capped at 100 MB per file and 256 MB per call
 (downloaded plus decompressed); earnings/sales are never totalled from a
 partial set of files.
 
-### AdMob (read-only)
+### AdMob
 
 | Tool | Description |
 | --- | --- |
 | `admob_list_accounts` | The signed-in user's AdMob accounts, with currency and time zone |
 | `admob_list_resources` | Apps, ad units, ad sources, mediation groups, adapters of an ad source, mappings of an ad unit |
 | `admob_report` | Estimated earnings, impressions, eCPM, match and show rate: `network`, `mediation` or `campaign` report, by day, app, ad unit, country and more |
+| `admob_create_app` | Add an app; linking it to its store page needs a `confirm_token` |
+| `admob_create_ad_unit` | Create an ad unit, with a reward for rewarded ads |
+| `admob_create_ad_unit_mappings` | Connect ad units to the units of other ad networks, up to 100 at once |
+| `admob_create_mediation_group` | Create a mediation group with its ad sources |
+| `admob_update_mediation_group` | Change eCPM, state, ad sources or ad units of a group; removing a line needs a `confirm_token` |
+| `admob_create_mediation_experiment` | Start an A/B test of a mediation group |
+| `admob_stop_mediation_experiment` | End the A/B test and keep one variant; needs a `confirm_token` |
 
 The AdMob API works with a Google user's consent, not with the Play service
 account, so it needs a sign-in of its own, once:
@@ -524,7 +534,11 @@ account, so it needs a sign-in of its own, once:
 4. Run `play-store-mcp admob-login /path/to/client.json` and sign in with the
    Google account that can open your AdMob account. Then check it with `play-store-mcp doctor`.
 
-The sign-in allows reading only. It is stored in
+The sign-in allows reading only. For the tools that create or change something,
+sign in with `admob-login --allow-writes` and allow writes on the server
+(`PLAY_STORE_MCP_ALLOW_WRITES=1`). Google opens these methods only to some
+accounts: if they answer with 403, ask your AdMob account manager for access. The
+API cannot delete apps, ad units or mediation groups. The sign-in is stored in
 `~/.config/play-store-mcp/admob-token.json`, readable by your user only. To undo
 it, delete that file and remove the app in your Google Account's third-party
 connections. Requests that bring their own credentials cannot use these tools.
@@ -571,7 +585,7 @@ connections. Requests that bring their own credentials cannot use these tools.
 | `PLAY_STORE_MCP_UPLOAD_TIMEOUT` | Socket read timeout, in seconds, for artifact uploads (APK, AAB, mapping, expansion, internal app sharing). Play can take many minutes to answer a large upload; when the client gives up first the real HTTP status is lost and the failure looks like a network fault | No (default: 1200) |
 | `PLAY_STORE_MCP_DOWNLOAD_DIR` | Directory that APK/AAB downloads are confined to (path-traversal / arbitrary-write protection). Downloads are always confined; defaults to the working directory when unset | No (defaults to cwd); **recommended** for network/hosted deployments — the server warns if unset |
 | `PLAY_STORE_GCS_BUCKET` | Play bulk-reports bucket (`gs://pubsite_prod_rev_…`, from Play Console "Copy Cloud Storage URI") for the bulk report tools | Only for the bulk report tools |
-| `PLAY_STORE_MCP_ADMOB_TOKEN_FILE` | Where `admob-login` stores the [AdMob](#admob-read-only) sign-in | No (default: `~/.config/play-store-mcp/admob-token.json`) |
+| `PLAY_STORE_MCP_ADMOB_TOKEN_FILE` | Where `admob-login` stores the [AdMob](#admob) sign-in | No (default: `~/.config/play-store-mcp/admob-token.json`) |
 | `PLAY_STORE_MCP_DEFAULT_PACKAGE` | App used when a **read** tool is called without `package_name`. Write tools always need it, and requests with their own credentials never use the default | No |
 | `PLAY_STORE_MCP_PUBLIC_STORE` | `1` turns on the tools that read [public Play Store pages](#public-play-store-pages-opt-in-read-only) (default: off) | No |
 | `PLAY_STORE_MCP_CHANGES_IN_REVIEW` | What a commit does when the app has changes in review: `cancel` cancels that review and submits everything (Google's default), `error` refuses the commit. An unknown value counts as `error` | No |

@@ -100,7 +100,8 @@ def _check_admob() -> Result:
     ids = [str(a.get("publisherId")) for a in AdmobClient().list_accounts()["accounts"]]
     if not ids:
         return FAIL, "the signed-in Google account has no AdMob account; sign in with another one"
-    return OK, f"can read {_listed(ids)}"
+    access = "read and change" if admob_auth.allows_writes() else "read"
+    return OK, f"can {access} {_listed(ids)}"
 
 
 def _run(check: Callable[[], Result]) -> Result:

@@ -29,6 +29,7 @@ Deploy an APK or AAB file to a Play Store track.
 | `release_notes` | string | No | `null` | Release notes for this version |
 | `release_notes_language` | string | No | `en-US` | Language code for release notes |
 | `rollout_percentage` | float | No | `100.0` | Rollout percentage (0–100) |
+| `validate_only` | bool | No | `false` | Google checks the release, then it is discarded; nothing is published |
 
 ```python
 deploy_app(
@@ -65,6 +66,7 @@ Deploy with release notes in multiple languages.
 | `file_path` | string | Yes | — | Absolute path to APK or AAB file |
 | `release_notes` | dict | Yes | — | Language code → release notes mapping |
 | `rollout_percentage` | float | No | `100.0` | Rollout percentage (0–100) |
+| `validate_only` | bool | No | `false` | Google checks the release, then it is discarded; nothing is published |
 
 ```python
 deploy_app_multilang(
@@ -94,6 +96,7 @@ Promote a release from one track to another.
 | `to_track` | string | Yes | — | Destination track |
 | `version_code` | int | Yes | — | Version code to promote |
 | `rollout_percentage` | float | No | `100.0` | Rollout percentage on target track |
+| `validate_only` | bool | No | `false` | Google checks the release, then it is discarded; nothing is published |
 
 ```python
 promote_release(
@@ -153,6 +156,7 @@ Update the rollout percentage for a staged release. Set to 100 to complete the r
 | `track` | string | Yes | Track containing the release |
 | `version_code` | int | Yes | Version code of the staged release |
 | `rollout_percentage` | float | Yes | New rollout percentage (0–100) |
+| `validate_only` | bool | No | Default `false`. Google checks the release, then it is discarded; nothing is published |
 
 ```python
 # Increase rollout to 50%

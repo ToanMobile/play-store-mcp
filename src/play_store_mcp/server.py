@@ -16,7 +16,7 @@ import sys
 from contextlib import asynccontextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
 import uvicorn
@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse
 
 from play_store_mcp import (
     admob_auth,
+    admob_writes,
     api_get,
     aso,
     confirmation,
@@ -729,6 +730,7 @@ def deploy_app(
     release_notes: str | None = None,
     release_notes_language: str = "en-US",
     rollout_percentage: float = 100.0,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
     """Deploy an APK or AAB file to a Play Store track.
 
@@ -740,6 +742,8 @@ def deploy_app(
                       or use release_notes_multilang for multiple languages)
         release_notes_language: Language code for release notes (default: en-US)
         rollout_percentage: Rollout percentage (0-100). Default 100 for full rollout.
+        validate_only: Have Google check the release and then discard it. Nothing is
+            published. A file is still uploaded for the check.
 
     Returns:
         Deployment result with success status and details
@@ -760,6 +764,7 @@ def deploy_app(
         release_notes=release_notes,
         release_notes_language=release_notes_language,
         rollout_percentage=rollout_percentage,
+        validate_only=validate_only,
     )
 
     return result.model_dump()
@@ -772,6 +777,7 @@ def deploy_app_multilang(
     file_path: str,
     release_notes: dict[str, str],
     rollout_percentage: float = 100.0,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
     """Deploy an APK or AAB file with multi-language release notes.
 
@@ -782,6 +788,8 @@ def deploy_app_multilang(
         release_notes: Dictionary mapping language codes to release notes
                       (e.g., {"en-US": "Bug fixes", "es-ES": "Corrección de errores"})
         rollout_percentage: Rollout percentage (0-100). Default 100 for full rollout.
+        validate_only: Have Google check the release and then discard it. Nothing is
+            published. A file is still uploaded for the check.
 
     Returns:
         Deployment result with success status and details
@@ -801,6 +809,7 @@ def deploy_app_multilang(
         file_path=file_path,
         release_notes=release_notes,
         rollout_percentage=rollout_percentage,
+        validate_only=validate_only,
     )
 
     return result.model_dump()
@@ -813,6 +822,7 @@ def promote_release(
     to_track: str,
     version_code: int,
     rollout_percentage: float = 100.0,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
     """Promote a release from one track to another.
 
@@ -822,6 +832,7 @@ def promote_release(
         to_track: Destination track (alpha, beta, production)
         version_code: Version code to promote
         rollout_percentage: Rollout percentage for target track (0-100)
+        validate_only: Have Google check the change and then discard it. Nothing is published.
 
     Returns:
         Promotion result with success status and details
@@ -839,6 +850,7 @@ def promote_release(
         to_track=to_track,
         version_code=version_code,
         rollout_percentage=rollout_percentage,
+        validate_only=validate_only,
     )
 
     return result.model_dump()
@@ -1008,6 +1020,7 @@ def update_rollout(
     track: str,
     version_code: int,
     rollout_percentage: float,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
     """Update the rollout percentage for a staged release.
 
@@ -1019,6 +1032,7 @@ def update_rollout(
         track: Track containing the release
         version_code: Version code of the staged release
         rollout_percentage: New rollout percentage (0-100)
+        validate_only: Have Google check the change and then discard it. Nothing is published.
 
     Returns:
         Result with success status and details
@@ -1035,6 +1049,7 @@ def update_rollout(
         track=track,
         version_code=version_code,
         rollout_percentage=rollout_percentage,
+        validate_only=validate_only,
     )
 
     return result.model_dump()
@@ -5587,7 +5602,7 @@ def analytics_run_realtime_report(
 
 
 # =============================================================================
-# AdMob (read-only, authorized by `play-store-mcp admob-login`)
+# AdMob (authorized by `play-store-mcp admob-login`)
 # =============================================================================
 
 
@@ -5677,6 +5692,273 @@ def admob_report(
             max_rows,
             account_id,
         )
+    )
+
+
+def _admob_write(
+    operation: str,
+    build_write: Callable[[AdmobClient], admob_writes.Write],
+    *,
+    confirm: bool = False,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Check, build and send an AdMob write; with ``confirm`` only after a preview."""
+
+    def _send() -> dict[str, Any]:
+        client = get_admob_client_from_context()
+        client.check_write_access()
+        write = build_write(client)
+        if confirm:
+            pending = _confirm(
+                operation, write.arguments, confirm_token, lambda: {"request": write.arguments}
+            )
+            if pending is not None:
+                return pending
+        return {"success": True, "result": client.apply(write)}
+
+    return _report_errors(_send)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def admob_create_app(
+    platform: admob_writes.Platform,
+    display_name: str | None = None,
+    store_id: str | None = None,
+    android_stores: list[admob_writes.AndroidStore] | None = None,
+    account_id: str | None = None,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Add an app to AdMob. The API cannot delete it again.
+
+    With store_id two calls are needed, because the link to the store cannot be
+    undone: the first call returns a preview and a confirm_token. Call again with
+    the token only if the user agrees.
+
+    Args:
+        platform: "ANDROID" or "IOS"
+        display_name: Name in AdMob; needed if the app is not in a store yet
+        store_id: Links a published app: its package name, or the number in the App Store
+        android_stores: Stores that have the app (default: Google Play)
+        account_id: Publisher id like "pub-1234567890123456"; not needed if the user
+            has one account
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("admob_create_app"):
+        return blocked
+    return _admob_write(
+        "admob_create_app",
+        lambda client: admob_writes.create_app(
+            client.account_name(account_id), platform, display_name, store_id, android_stores
+        ),
+        confirm=store_id is not None,
+        confirm_token=confirm_token,
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def admob_create_ad_unit(
+    app_id: str,
+    display_name: str,
+    ad_format: admob_writes.AdFormat,
+    ad_types: list[admob_writes.AdType] | None = None,
+    reward_amount: int | None = None,
+    reward_item: str | None = None,
+) -> dict[str, Any]:
+    """Create an ad unit for an AdMob app. The result has its `adUnitId`.
+
+    The API cannot change or delete an ad unit afterwards.
+
+    Args:
+        app_id: AdMob app id, "ca-app-pub-...~123" (`admob_list_resources`)
+        display_name: Name in AdMob, at most 80 characters
+        ad_format: APP_OPEN, BANNER, INTERSTITIAL, NATIVE, REWARDED or REWARDED_INTERSTITIAL
+        ad_types: RICH_MEDIA (text, image), VIDEO, or both
+        reward_amount: Only for REWARDED, together with reward_item
+        reward_item: What the user gets, e.g. "coins"
+    """
+    if blocked := _read_only_block("admob_create_ad_unit"):
+        return blocked
+    return _admob_write(
+        "admob_create_ad_unit",
+        lambda _client: admob_writes.create_ad_unit(
+            app_id, display_name, ad_format, ad_types, reward_amount, reward_item
+        ),
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def admob_create_ad_unit_mappings(mappings: list[admob_writes.AdUnitMapping]) -> dict[str, Any]:
+    """Connect ad units to the units of other ad networks, for mediation.
+
+    Each result has the `name` that a mediation line needs. The API cannot change
+    or delete a mapping afterwards.
+
+    Args:
+        mappings: 1 to 100 mappings, all for ad units of one AdMob account
+    """
+    if blocked := _read_only_block("admob_create_ad_unit_mappings"):
+        return blocked
+    return _admob_write(
+        "admob_create_ad_unit_mappings",
+        lambda _client: admob_writes.create_ad_unit_mappings(mappings),
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def admob_create_mediation_group(
+    display_name: str,
+    platform: admob_writes.Platform,
+    ad_format: admob_writes.AdFormat,
+    ad_unit_ids: list[str],
+    lines: list[admob_writes.MediationLine],
+    targeted_regions: list[str] | None = None,
+    excluded_regions: list[str] | None = None,
+    idfa_targeting: admob_writes.IdfaTargeting | None = None,
+    enabled: bool = True,
+    account_id: str | None = None,
+) -> dict[str, Any]:
+    """Create a mediation group. If enabled, it takes part in choosing ads at once.
+
+    The API cannot rename, disable or delete a group afterwards.
+
+    Args:
+        display_name: At most 120 characters
+        platform: "ANDROID" or "IOS"
+        ad_format: Format of the ad units
+        ad_unit_ids: Ad units of this group, "ca-app-pub-.../123"
+        lines: The ad sources and their eCPM
+        targeted_regions: Only these countries, e.g. ["US"] (default: all)
+        excluded_regions: All countries but these; not together with targeted_regions
+        idfa_targeting: Only for IOS: ALL, AVAILABLE or NOT_AVAILABLE
+        enabled: False creates the group without serving ads
+        account_id: Publisher id like "pub-1234567890123456"; not needed if the user
+            has one account
+    """
+    if blocked := _read_only_block("admob_create_mediation_group"):
+        return blocked
+    return _admob_write(
+        "admob_create_mediation_group",
+        lambda client: admob_writes.create_mediation_group(
+            client.account_name(account_id),
+            display_name,
+            platform,
+            ad_format,
+            ad_unit_ids,
+            lines,
+            targeted_regions=targeted_regions,
+            excluded_regions=excluded_regions,
+            idfa_targeting=idfa_targeting,
+            enabled=enabled,
+        ),
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def admob_update_mediation_group(
+    mediation_group_id: str,
+    change_lines: dict[str, admob_writes.MediationLineChange] | None = None,
+    add_lines: list[admob_writes.MediationLine] | None = None,
+    remove_line_ids: list[str] | None = None,
+    ad_unit_ids: list[str] | None = None,
+    account_id: str | None = None,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Change the lines or ad units of a mediation group. This can affect ad revenue.
+
+    Only what is given changes. Read the group first with
+    `admob_list_resources("mediation_groups")`. Removing a line cannot be undone, so
+    remove_line_ids needs two calls: the first returns a preview and a confirm_token.
+    Call again with the token only if the user agrees. Disabling a line can be undone.
+
+    Args:
+        mediation_group_id: The number in `mediationGroupId`
+        change_lines: Line id to its new values
+        add_lines: New ad sources
+        remove_line_ids: Lines to remove for good
+        ad_unit_ids: Replaces the whole list of ad units, so include those to keep
+        account_id: Publisher id like "pub-1234567890123456"; not needed if the user
+            has one account
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("admob_update_mediation_group"):
+        return blocked
+    return _admob_write(
+        "admob_update_mediation_group",
+        lambda client: admob_writes.update_mediation_group(
+            client.account_name(account_id),
+            mediation_group_id,
+            change_lines,
+            add_lines,
+            remove_line_ids,
+            ad_unit_ids,
+        ),
+        confirm=bool(remove_line_ids),
+        confirm_token=confirm_token,
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def admob_create_mediation_experiment(
+    mediation_group_id: str,
+    display_name: str,
+    treatment_percentage: int,
+    treatment_lines: list[admob_writes.MediationLine],
+    account_id: str | None = None,
+) -> dict[str, Any]:
+    """Start an A/B test of a mediation group, with real users.
+
+    Variant A is the group as it is, variant B has the treatment lines.
+
+    Args:
+        mediation_group_id: The number in `mediationGroupId`
+        display_name: Name of the experiment
+        treatment_percentage: Share of the traffic for variant B, 1-99
+        treatment_lines: The lines of variant B
+        account_id: Publisher id like "pub-1234567890123456"; not needed if the user
+            has one account
+    """
+    if blocked := _read_only_block("admob_create_mediation_experiment"):
+        return blocked
+    return _admob_write(
+        "admob_create_mediation_experiment",
+        lambda client: admob_writes.create_experiment(
+            client.account_name(account_id),
+            mediation_group_id,
+            display_name,
+            treatment_percentage,
+            treatment_lines,
+        ),
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def admob_stop_mediation_experiment(
+    mediation_group_id: str,
+    keep: Literal["A", "B"],
+    account_id: str | None = None,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """End the A/B test of a mediation group and keep one variant. Two calls are needed.
+
+    The first call changes nothing: it returns a preview and a confirm_token. Call
+    again with the token only if the user agrees. There is no undo.
+
+    Args:
+        mediation_group_id: The number in `mediationGroupId`
+        keep: "A" for the original lines, "B" for the treatment lines
+        account_id: Publisher id like "pub-1234567890123456"; not needed if the user
+            has one account
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("admob_stop_mediation_experiment"):
+        return blocked
+    return _admob_write(
+        "admob_stop_mediation_experiment",
+        lambda client: admob_writes.stop_experiment(
+            client.account_name(account_id), mediation_group_id, keep
+        ),
+        confirm=True,
+        confirm_token=confirm_token,
     )
 
 

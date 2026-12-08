@@ -1,4 +1,4 @@
-"""AdMob: the sign-in, the token file, and the read-only tools."""
+"""AdMob: the sign-in, the token file, and the tools that read."""
 
 from __future__ import annotations
 
@@ -151,8 +151,8 @@ def test_all_methods_used_accept_the_read_only_scope():
 async def test_tools_are_marked_read_only():
     async with Client(server.mcp) as client:
         tools = {t.name: t for t in await client.list_tools() if t.name.startswith("admob_")}
-    assert set(tools) == {"admob_list_accounts", "admob_list_resources", "admob_report"}
-    assert all(t.annotations.read_only_hint for t in tools.values())
+    reading = {name for name, tool in tools.items() if tool.annotations.read_only_hint}
+    assert reading == {"admob_list_accounts", "admob_list_resources", "admob_report"}
 
 
 # --- lists -----------------------------------------------------------------------
@@ -401,8 +401,8 @@ def test_a_new_sign_in_reaches_a_running_server(monkeypatch):
     """Also if the old one still works, and for both API versions."""
     used: list[tuple[str, str]] = []
 
-    def fake_build(name: str, version: str, *, credentials: Any, **_: Any) -> Any:
-        used.append((version, credentials.refresh_token))
+    def fake_build(name: str, version: str, *, http: Any, **_: Any) -> Any:
+        used.append((version, http.credentials.refresh_token))
         http = FakeHttp(apps={}, adSources={})
         return build(name, version, http=http, cache_discovery=False)
 
@@ -575,6 +575,7 @@ def test_sign_in_stores_a_private_refresh_token(google, client_file, capsys):
         "refresh_token": "refresh-value",
         "client_id": CLIENT["client_id"],
         "client_secret": CLIENT["client_secret"],
+        "scopes": admob_auth.ADMOB_SCOPES,
     }
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
@@ -685,6 +686,7 @@ def test_doctor_checks_admob_without_a_service_account(
     monkeypatch.delenv("GOOGLE_PLAY_STORE_CREDENTIALS", raising=False)
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     monkeypatch.setenv(admob_auth.SIGN_IN_FILE_ENV, "/configured")
+    monkeypatch.setattr("play_store_mcp.admob_auth.allows_writes", lambda: False)
     admob(accounts={"account": accounts})
     check = _doctor(capsys)
     assert check["status"] == status

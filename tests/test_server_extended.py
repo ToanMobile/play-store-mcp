@@ -184,6 +184,7 @@ class TestDeployAppTool:
             release_notes=None,
             release_notes_language="en-US",
             rollout_percentage=100.0,
+            validate_only=False,
         )
         assert result["success"] is True
         assert result["version_code"] == 100
@@ -212,6 +213,7 @@ class TestDeployAppTool:
             file_path=tmp_aab,
             release_notes=notes,
             rollout_percentage=100.0,
+            validate_only=False,
         )
         assert result["success"] is True
 
@@ -237,6 +239,7 @@ class TestPromoteReleaseTool:
             to_track="production",
             version_code=100,
             rollout_percentage=100.0,
+            validate_only=False,
         )
         assert result["success"] is True
 
@@ -310,6 +313,7 @@ class TestUpdateRolloutTool:
             track="production",
             version_code=100,
             rollout_percentage=50.0,
+            validate_only=False,
         )
         assert result["success"] is True
 

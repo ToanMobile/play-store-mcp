@@ -564,6 +564,33 @@ WRITE_TOOLS = [
             "sample_content_provided": False,
         },
     ),
+    ("admob_create_app", {"platform": "ANDROID", "display_name": "App"}),
+    (
+        "admob_create_ad_unit",
+        {"app_id": "ca-app-pub-1~2", "display_name": "Unit", "ad_format": "BANNER"},
+    ),
+    ("admob_create_ad_unit_mappings", {"mappings": []}),
+    (
+        "admob_create_mediation_group",
+        {
+            "display_name": "Group",
+            "platform": "ANDROID",
+            "ad_format": "BANNER",
+            "ad_unit_ids": [],
+            "lines": [],
+        },
+    ),
+    ("admob_update_mediation_group", {"mediation_group_id": "1"}),
+    (
+        "admob_create_mediation_experiment",
+        {
+            "mediation_group_id": "1",
+            "display_name": "Test",
+            "treatment_percentage": 50,
+            "treatment_lines": [],
+        },
+    ),
+    ("admob_stop_mediation_experiment", {"mediation_group_id": "1", "keep": "A"}),
 ]
 
 
@@ -572,6 +599,7 @@ def test_write_tool_blocked_in_read_only(monkeypatch, tool_name, kwargs):
     monkeypatch.setattr(server, "READ_ONLY", True)
     mock_ctx = MagicMock()  # get_client_from_context must NOT be called
     monkeypatch.setattr(server, "get_client_from_context", mock_ctx)
+    monkeypatch.setattr(server, "get_admob_client_from_context", mock_ctx)
 
     result = getattr(server, tool_name)(**kwargs)
 
