@@ -172,7 +172,7 @@ halt_release(
 
 ## update_rollout
 
-Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft, which replaces an older release that is still in a staged rollout. A newer release in its place is never replaced: the tool refuses.
+Update the rollout percentage for a staged release. Set to 100 to complete the rollout; the release then replaces the previous full one. This also publishes a draft, which replaces an older release that is still in a staged rollout. If a release in its place looks newer, the tool refuses. With several version codes it compares the lowest ones that the two releases do not share.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

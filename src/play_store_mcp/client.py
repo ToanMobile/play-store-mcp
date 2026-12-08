@@ -561,14 +561,18 @@ def _limit_text(targeting: dict[str, Any]) -> str:
 def _find_release(
     releases: list[dict[str, Any]], version_code: int, track: str
 ) -> dict[str, Any] | None:
-    """The release of ``track`` with this version code, or None."""
-    matching = [r for r in releases if str(version_code) in map(str, r.get("versionCodes", []))]
-    if len(matching) > 1:
+    """The release of ``track`` with this version code, or None.
+
+    If several have it, it means the one that has no version code of its own.
+    """
+    matching = [release for release in releases if version_code in _versions(release)]
+    found = [r for r in matching if all(_versions(r) <= _versions(other) for other in matching)]
+    if matching and len(found) != 1:
         raise PlayStoreClientError(
             f"Version {version_code} is in more than one release of track {track}. Use a "
             "version code that only the intended release has"
         )
-    return matching[0] if matching else None
+    return found[0] if found else None
 
 
 class _UnknownOutcomeError(PlayStoreClientError):
@@ -1894,8 +1898,11 @@ class PlayStoreClient:
                     f"{_limit_text(target.pop('countryTargeting'))}: pass the countries to "
                     "update_rollout when you resume it, or it goes to every country"
                 )
-                failure = f"Halt without a country limit failed. {lost}"
-                save(edit_id)
+                try:
+                    save(edit_id)
+                except _UnknownOutcomeError:
+                    failure = f"Halt without a country limit is not confirmed. {lost}"
+                    raise
                 message += f". {lost}"
 
             return DeploymentResult(
@@ -1976,7 +1983,7 @@ class PlayStoreClient:
                     error="VersionNotFound",
                 )
 
-            was_running = target.get("status") == "inProgress"
+            before = target.get("status")
             if all_countries:
                 target.pop("countryTargeting", None)
             if country_targeting:
@@ -1997,29 +2004,33 @@ class PlayStoreClient:
 
             # A track has one full and one staged release. The target replaces the
             # one in its place if that is older, and an older staged release in any case.
-            # A running rollout is always newer than the full release.
-            newer = [
-                version
-                for release in releases
-                if release.get("status") == target["status"]
-                and (version := _newer_version(release, target))
-            ]
-            if newer and not was_running:
-                raise PlayStoreClientError(
-                    f"Version {newer[0]} is newer and already "
-                    + (
-                        f"fully released on {track}. To go back to version {version_code}, use "
-                        "the Play Console"
-                        if target["status"] == "completed"
-                        else f"in a staged rollout on {track}. Halt or complete it first"
+            def newer(release: dict[str, Any]) -> int | None:
+                """The version code that makes ``release`` newer than the target, or None."""
+                # A running rollout is always newer than the full release.
+                if (before, release.get("status")) == ("inProgress", "completed"):
+                    return None
+                if (before, release.get("status")) == ("completed", "inProgress"):
+                    return min(_versions(release), default=None)
+                return _newer_version(release, target)
+
+            for release in releases:
+                status = release.get("status")
+                if release is target or status not in (target["status"], "completed"):
+                    continue
+                if version := newer(release):
+                    raise PlayStoreClientError(
+                        f"Version {version} is already fully released on {track} and looks newer. "
+                        f"To publish version {version_code} all the same, use the Play Console"
+                        if status == "completed"
+                        else f"Version {version} is newer and already in a staged rollout on "
+                        f"{track}. Halt or complete it first"
                     )
-                )
 
             def replaced(release: dict[str, Any]) -> bool:
                 if release is target:
                     return False
                 if release.get("status") == "inProgress":
-                    return _newer_version(release, target) is None
+                    return newer(release) is None
                 return target["status"] == "completed" and release.get("status") == "completed"
 
             releases = [release for release in releases if not replaced(release)]

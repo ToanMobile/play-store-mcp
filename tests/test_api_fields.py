@@ -767,7 +767,7 @@ async def test_an_older_release_does_not_replace_a_newer_full_one(releases):
     arguments = {"track": "production", "version_code": 5, "rollout_percentage": 100}
     result = await _call("update_rollout", **arguments)
     assert result["success"] is False
-    assert "Version 6 is newer" in result["error"]
+    assert "Version 6 is already fully released" in result["error"]
     assert releases.commits == 0
 
 
@@ -821,8 +821,9 @@ async def test_releases_that_share_their_highest_code_are_compared(releases, sta
     releases.answers["GET", PRODUCTION] = {"releases": [draft, live]}
     arguments = {"track": "production", "version_code": 11, "rollout_percentage": percentage}
     result = await _call("update_rollout", **arguments)
-    if (status == "completed") == (percentage == 100):
-        assert "Version 12 is newer" in result["error"]
+    if status == "completed" or percentage == 20:
+        assert "Version 12 is" in result["error"]
+        assert "newer" in result["error"]
     else:
         assert live in _put(releases)
 
@@ -847,10 +848,40 @@ async def test_a_high_code_for_other_devices_does_not_make_a_release_newer(
     arguments = {"track": "production", "version_code": int(codes[0]), "rollout_percentage": 100}
     result = await _call("update_rollout", **arguments)
     if refused:
-        assert "Version 10 is newer" in result["error"]
+        assert "Version 10 is already fully released" in result["error"]
+        # Not in two steps either.
+        result = await _call("update_rollout", **{**arguments, "rollout_percentage": 50})
+        assert "Version 10 is already fully released" in result["error"]
         assert releases.commits == 0
     else:
         assert _put(releases) == [{"versionCodes": codes, "status": "completed"}]
+
+
+async def test_the_full_release_never_replaces_a_running_rollout(releases):
+    full = {"versionCodes": ["2005", "4005"], "status": "completed"}
+    running = {**STAGED, "versionCodes": ["1006", "2006", "4006"]}
+    releases.answers["GET", PRODUCTION] = {"releases": [running, full]}
+    arguments = {"track": "production", "version_code": 2005}
+    refused = await _call("update_rollout", **arguments, rollout_percentage=20)
+    assert "already in a staged rollout" in refused["error"]
+    await _call("update_rollout", **arguments, rollout_percentage=100)
+    assert _put(releases) == [running, full]
+
+
+async def test_a_release_without_a_code_of_its_own_can_be_changed(releases):
+    draft = {"versionCodes": ["7", "1007"], "status": "draft"}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, STAGED, OLD]}
+    arguments = {"track": "production", "version_code": 7, "rollout_percentage": 50}
+    await _call("update_rollout", **arguments)
+    assert _put(releases) == [draft, {**STAGED, "userFraction": 0.5}, OLD]
+
+
+async def test_a_halt_refused_for_another_reason_does_not_blame_the_limit(releases):
+    limited = {**STAGED, "countryTargeting": {"countries": ["VN"]}}
+    releases.answers["GET", PRODUCTION] = {"releases": [limited, OLD]}
+    releases.answers[COMMIT] = [_error(400), _error(400)]
+    result = await _call("halt_release", track="production", version_code=7)
+    assert result["message"] == "Halt failed: refused 400"
 
 
 async def test_the_first_draft_of_a_track(releases):
