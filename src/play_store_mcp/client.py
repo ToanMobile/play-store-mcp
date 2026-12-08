@@ -572,18 +572,14 @@ def _limit_text(targeting: dict[str, Any]) -> str:
 def _find_release(
     releases: list[dict[str, Any]], version_code: int, track: str
 ) -> dict[str, Any] | None:
-    """The release of ``track`` with this version code, or None.
-
-    If several have it, it means the one that has no version code of its own.
-    """
+    """The release of ``track`` with this version code, or None. Never a guess."""
     matching = [release for release in releases if version_code in _versions(release)]
-    found = [r for r in matching if all(_versions(r) <= _versions(other) for other in matching)]
-    if matching and len(found) != 1:
+    if len(matching) > 1:
         raise PlayStoreClientError(
             f"Version {version_code} is in more than one release of track {track}. Use a "
-            "version code that only the intended release has"
+            "version code that only the intended release has, or the Play Console"
         )
-    return found[0] if found else None
+    return matching[0] if matching else None
 
 
 class _UnknownOutcomeError(PlayStoreClientError):
@@ -2033,7 +2029,15 @@ class PlayStoreClient:
 
             for release in releases:
                 status = release.get("status")
-                if release is target or status not in (target["status"], "completed"):
+                if release is target:
+                    continue
+                # A newer rollout can go on above the target, but only if it is clearly newer.
+                unclear = (
+                    status == "inProgress"
+                    and before != "completed"
+                    and _newer_version(target, release) is not None
+                )
+                if status not in (target["status"], "completed") and not unclear:
                     continue
                 if version := newer(release):
                     raise PlayStoreClientError(
@@ -7055,6 +7059,10 @@ class PlayStoreClient:
                 service.generatedapks().list(packageName=package_name, versionCode=version_code)
             )
 
+            def variant_id(apk_type: str, apk: dict[str, Any]) -> int | None:
+                # Google's JSON can omit a zero, and variants start at 0.
+                return apk.get("variantId", 0 if apk_type in ("split", "standalone") else None)
+
             downloads: list[GeneratedApksDownload] = []
             for entry in result.get("generatedApks", []):
                 # Each signing-key entry holds several sub-lists (plus optional
@@ -7090,7 +7098,7 @@ class PlayStoreClient:
                         apk_type=apk_type,
                         module_name=apk.get("moduleName"),
                         split_id=apk.get("splitId"),
-                        variant_id=apk.get("variantId"),
+                        variant_id=variant_id(apk_type, apk),
                         slice_id=apk.get("sliceId"),
                         version=apk.get("version"),
                         recovery_id=apk.get("recoveryId"),
@@ -7101,7 +7109,7 @@ class PlayStoreClient:
                             described.get(apk["downloadId"], {}).get("targeting")
                         ),
                         variant_targeting=_target_values(
-                            variants.get(apk.get("variantId"), {}).get("targeting")
+                            variants.get(variant_id(apk_type, apk), {}).get("targeting")
                         ),
                     )
                     for field_name, apk_type, apks in groups

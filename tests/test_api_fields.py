@@ -366,6 +366,20 @@ async def test_generated_apks_say_which_devices_they_are_for(play):
     assert asset["variant_targeting"] is None
 
 
+async def test_the_first_variant_has_its_devices_without_a_number(play):
+    sdk = {"sdkVersionTargeting": {"value": [{"min": 21}]}}
+    entry = {
+        "generatedStandaloneApks": [{"downloadId": "d1"}],
+        "generatedUniversalApk": {"downloadId": "d2"},
+        "targetingInfo": {"variant": [{"targeting": sdk}]},
+    }
+    play.answers["GET", f"{ROOT}/generatedApks/7"] = {"generatedApks": [entry]}
+    standalone, universal = (await _call("list_generated_apks", version_code=7))["result"]
+    assert standalone["variant_id"] == 0
+    assert standalone["variant_targeting"] == {"sdkVersionTargeting": [{"min": 21}]}
+    assert (universal["variant_id"], universal["variant_targeting"]) == (None, None)
+
+
 async def test_offer_lists_count_regions_instead_of_repeating_them(play):
     regions = [{"regionCode": "VN"}, {"regionCode": "US"}]
     phase = {"duration": "P1Y", "regionalConfigs": regions}
@@ -933,12 +947,37 @@ async def test_the_full_release_never_replaces_a_running_rollout(releases):
     assert _put(releases) == [running, full]
 
 
-async def test_a_release_without_a_code_of_its_own_can_be_changed(releases):
-    draft = {"versionCodes": ["7", "1007"], "status": "draft"}
-    releases.answers["GET", PRODUCTION] = {"releases": [draft, STAGED, OLD]}
-    arguments = {"track": "production", "version_code": 7, "rollout_percentage": 50}
-    await _call("update_rollout", **arguments)
-    assert _put(releases) == [draft, {**STAGED, "userFraction": 0.5}, OLD]
+@pytest.mark.parametrize("newer", ["inProgress", "halted", "draft"])
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("halt_release", {"track": "production"}),
+        ("update_rollout", {"track": "production", "rollout_percentage": 100}),
+        ("update_rollout", {"track": "production", "rollout_percentage": 20}),
+        ("promote_release", {"from_track": "production", "to_track": "beta"}),
+    ],
+)
+async def test_a_code_that_a_newer_release_kept_is_never_guessed(releases, newer, tool, arguments):
+    """The newer release keeps 7 and adds 1007: 7 could mean either."""
+    added = {"versionCodes": ["7", "1007"], "status": newer}
+    full = {"versionCodes": ["7"], "status": "completed"}
+    releases.answers["GET", PRODUCTION] = {"releases": [added, full]}
+    result = await _call(tool, **arguments, version_code=7)
+    if tool == "halt_release" and newer == "draft":  # only the full release can be meant
+        assert _put(releases) == [added, {**full, "status": "halted"}]
+        return
+    assert "more than one release" in result["error"]
+    assert releases.commits == 0
+
+
+async def test_a_rollout_of_unclear_age_is_not_left_beside_a_full_release(releases):
+    draft = {"versionCodes": ["8"], "status": "draft"}
+    running = {**STAGED, "versionCodes": ["7", "1007"]}
+    releases.answers["GET", PRODUCTION] = {"releases": [draft, running, OLD]}
+    arguments = {"track": "production", "version_code": 8, "rollout_percentage": 100}
+    result = await _call("update_rollout", **arguments)
+    assert "already in a staged rollout" in result["error"]
+    assert releases.commits == 0
 
 
 async def test_a_halt_refused_for_another_reason_does_not_blame_the_limit(releases):
