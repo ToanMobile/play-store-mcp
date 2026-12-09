@@ -33,6 +33,12 @@ def _package(package_name: str) -> str:
     return package_name
 
 
+def check_request(package_name: str, integrity_token: str) -> None:
+    """Refuse a package or token that could not be sent."""
+    _package(package_name)
+    _token(integrity_token)
+
+
 class IntegrityClient(GoogleApiClient):
     """Server-side calls of the Play Integrity API."""
 

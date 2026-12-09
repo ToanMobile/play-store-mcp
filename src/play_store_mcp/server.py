@@ -40,6 +40,7 @@ from play_store_mcp import (
     failure_log,
     games_client,
     guides,
+    integrity_client,
     public_store,
     remote_config_client,
     test_lab_client,
@@ -6313,6 +6314,7 @@ def write_device_recall(
 
     def _write() -> dict[str, Any]:
         bits = (bit_first, bit_second, bit_third)
+        integrity_client.check_request(package_name, integrity_token)  # before the preview
         preview = {"package_name": package_name, "new_values": list(bits)}
         pending = _confirm(
             "write_device_recall",
@@ -6657,22 +6659,44 @@ def appdist_upload_release(
         groups = app_distribution_client.aliases(group_aliases)
         client = get_app_distribution_client_from_context()
         result: dict[str, Any] = {"upload": client.upload(app_id, file_path)}
-        if not result["upload"]["done"]:
-            result["not_done"] = [
-                step
-                for step, wanted in (
-                    ("release_notes", release_notes),
-                    ("testers", testers or groups),
-                )
-                if wanted
-            ]
+        wanted = [
+            step
+            for step, given in (
+                ("release_notes", release_notes is not None),
+                ("testers", bool(testers or groups)),
+            )
+            if given
+        ]
+        release = result["upload"].get("release")
+        if not result["upload"]["done"] or release is None:
+            # The build is with Google; the next steps wait until it is a release.
+            result["not_done"] = wanted
+            if result["upload"]["done"]:
+                result["note"] = "Google sent no release; find it in appdist_list_releases."
             return result
-        release_id = result["upload"]["release"]["release_id"]
+        release_id = release["release_id"]
+        steps: list[tuple[str, Callable[[], Any]]] = []
         if release_notes is not None:
-            result["release"] = client.set_notes(app_id, release_id, release_notes)
+            steps.append(
+                ("release_notes", lambda: client.set_notes(app_id, release_id, release_notes))
+            )
         if testers or groups:
-            client.distribute(app_id, release_id, testers, groups)
-            result["distributed_to"] = {"testers": len(testers), "groups": groups}
+            steps.append(
+                ("testers", lambda: client.distribute(app_id, release_id, testers, groups))
+            )
+        for index, (step, run) in enumerate(steps):
+            try:
+                answer = run()
+            except PlayStoreClientError as e:
+                # The upload worked: say so, and which step did not.
+                result["failed_step"] = step
+                result["error"] = str(e)
+                result["not_done"] = [name for name, _ in steps[index + 1 :]]
+                return result
+            if step == "release_notes":
+                result["release"] = answer
+            else:
+                result["distributed_to"] = {"testers": len(testers), "groups": groups}
         result["success"] = True
         return result
 
@@ -6757,6 +6781,7 @@ def appdist_delete_releases(
         return blocked
 
     def _delete() -> dict[str, Any]:
+        app_distribution_client.release_names(app_id, release_ids)  # before any request
         client = get_app_distribution_client_from_context()
         ids = list(dict.fromkeys(r.strip() for r in release_ids))
         releases = [client.get_release(app_id, r) for r in ids]
@@ -6853,6 +6878,7 @@ def appdist_remove_testers(
 
     def _remove() -> dict[str, Any]:
         addresses = app_distribution_client.emails(emails)
+        app_distribution_client.project_name(project_number)  # before the preview
         preview = {"project_number": project_number, "emails": addresses}
         pending = _confirm("appdist_remove_testers", preview, confirm_token, lambda: preview)
         if pending is not None:
@@ -7028,7 +7054,7 @@ def testlab_run_test(
         results_gcs_path: Cloud Storage folder for results, gs://bucket/folder/
         test_type: "robo" (Google explores the app) or "instrumentation"
         test_apk_gcs_path: The androidTest APK, only and always for instrumentation
-        timeout_seconds: Per device, 60-3600 (default 900)
+        timeout_seconds: Per device, 60-3600 (default 900); at most 2700 on physical devices
         confirm_token: Token from the first call, valid once for 10 minutes
     """
     if blocked := _read_only_block("testlab_run_test"):

@@ -15,7 +15,7 @@ from typing import Any
 
 from googleapiclient.http import MediaFileUpload
 
-from play_store_mcp.client import PlayStoreClientError, confine_upload_path
+from play_store_mcp.client import PlayStoreClientError, _pages_in_budget, confine_upload_path
 from play_store_mcp.google_api import GoogleApiClient, page_size, segment
 from play_store_mcp.text_safety import clean_json
 
@@ -24,11 +24,13 @@ MAX_EMAILS = 999  # per request, as Google documents
 MAX_RELEASES_PER_DELETE = 100
 MAX_LIST = 1000
 _PAGE = 100
+_MAX_PAGES = 50
 # How long an upload is followed after the file arrived; Google keeps working on it.
 UPLOAD_WAIT_SECONDS = 300.0
 _POLL_SECONDS = 5.0
 
 _OPERATION = re.compile(r"projects/\d+/apps/[^/\s]+/releases/[^/\s]+/operations/[^/\s]+")
+_SAFE_SEGMENT = re.compile(r"[A-Za-z0-9:._~-]+")
 _APP_ID = re.compile(r"1:(\d+):android:[0-9a-f]+")
 _EMAIL = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+")
 _ALIAS = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -62,6 +64,16 @@ def project_name(project_number: str) -> str:
 
 def release_name(app_id: str, release_id: str) -> str:
     return f"{app_name(app_id)}/releases/{segment(release_id, 'release_id')}"
+
+
+def release_names(app_id: str, release_ids: list[str]) -> list[str]:
+    """The resource names of 1 to 100 releases, each once."""
+    names = list(dict.fromkeys(release_name(app_id, r) for r in release_ids))
+    if not names or len(names) > MAX_RELEASES_PER_DELETE:
+        raise PlayStoreClientError(
+            f"Give 1 to {MAX_RELEASES_PER_DELETE} release IDs (appdist_list_releases)"
+        )
+    return names
 
 
 def group_name(project_number: str, alias: str) -> str:
@@ -118,7 +130,7 @@ class AppDistributionClient(GoogleApiClient):
         limit = page_size(max_results, MAX_LIST)
         found: list[dict[str, Any]] = []
         token = None
-        while True:
+        for _ in _pages_in_budget(_MAX_PAGES):
             answer = self._call(
                 method(
                     pageSize=min(_PAGE, limit - len(found)),
@@ -130,7 +142,8 @@ class AppDistributionClient(GoogleApiClient):
             found.extend(answer.get(key, []))
             token = answer.get("nextPageToken")
             if not token or len(found) >= limit:
-                return found[:limit], bool(token)
+                break
+        return found[:limit], bool(token) or len(found) > limit
 
     # -- releases -------------------------------------------------------------
 
@@ -155,8 +168,10 @@ class AppDistributionClient(GoogleApiClient):
             .media()
             .upload(app=parent, media_body=MediaFileUpload(str(path), mimetype=mimetype))
         )
-        # Firebase names the release file after this header.
-        request.headers["X-Goog-Upload-File-Name"] = path.name
+        # Firebase names the release file after this header. A header carries only
+        # Latin-1 without line breaks; another name is left to Firebase.
+        if path.name.isascii() and path.name.isprintable():
+            request.headers["X-Goog-Upload-File-Name"] = path.name
         operation = self._upload(request, "upload the build")
         return self._follow(operation)
 
@@ -175,23 +190,41 @@ class AppDistributionClient(GoogleApiClient):
                     ),
                 }
             time.sleep(_POLL_SECONDS)
-            operation = self._call(operations.get(name=name), "follow the upload")
+            try:
+                operation = self._call(operations.get(name=name), "follow the upload")
+            except PlayStoreClientError as e:
+                # The build reached Google; only following it failed.
+                return {
+                    "done": False,
+                    "operation": name,
+                    "error": str(e),
+                    "note": (
+                        "The build was uploaded, but its processing could not be followed. "
+                        "Check it with appdist_get_upload_status; do not upload it again."
+                    ),
+                }
         if "error" in operation:
             error = operation["error"]
             raise PlayStoreClientError(
                 f"Google refused the build: {clean_json(error.get('message', error))}"
             )
         response = operation.get("response", {})
+        release = response.get("release")
         return {
             "done": True,
             "result": response.get("result"),
-            "release": _release(response.get("release", {})),
+            "release": _release(release)
+            if isinstance(release, dict) and release.get("name")
+            else None,
         }
 
     def upload_status(self, operation: str) -> dict[str, Any]:
         """The state of an upload operation, without waiting."""
         operation = (operation or "").strip()
-        if not _OPERATION.fullmatch(operation):
+        parts = operation.split("/")
+        if not _OPERATION.fullmatch(operation) or not all(
+            _SAFE_SEGMENT.fullmatch(part) and part not in (".", "..") for part in parts
+        ):
             raise PlayStoreClientError(
                 "operation must be the name appdist_upload_release returned, "
                 "projects/<number>/apps/<app id>/releases/<id>/operations/<id>"
@@ -233,11 +266,7 @@ class AppDistributionClient(GoogleApiClient):
         self._call(request, "distribute the release", changes=True)
 
     def delete_releases(self, app_id: str, release_ids: list[str]) -> None:
-        names = list(dict.fromkeys(release_name(app_id, r) for r in release_ids))
-        if not names or len(names) > MAX_RELEASES_PER_DELETE:
-            raise PlayStoreClientError(
-                f"Give 1 to {MAX_RELEASES_PER_DELETE} release IDs (appdist_list_releases)"
-            )
+        names = release_names(app_id, release_ids)
         request = (
             self._get_service()
             .projects()

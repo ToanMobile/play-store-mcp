@@ -23,8 +23,10 @@ from play_store_mcp.client import (
     DEFAULT_UPLOAD_TIMEOUT,
     HTTP_TIMEOUT_ENV,
     UPLOAD_TIMEOUT_ENV,
+    MalformedAnswerError,
     PlayStoreClientError,
     _execute_once,
+    _failure_reason,
     _http_error_detail,
     _new_http,
     _outcome_unknown,
@@ -59,6 +61,7 @@ class GoogleApiClient:
         self._credentials: Any = None
         self._upload_http: Any = None
         self._lock = threading.Lock()  # httplib2 is not thread-safe
+        self._upload_lock = threading.Lock()  # an upload must not hold up other calls
         self._build_lock = threading.Lock()
 
     def _get_service(self) -> Any:
@@ -66,22 +69,30 @@ class GoogleApiClient:
             return self._service
         with self._build_lock:
             if self._service is None:
-                self._credentials = load_service_account_credentials(
-                    credentials_json=self._credentials_json,
-                    credentials_path=self._credentials_path,
-                    scopes=self.SCOPES,
-                    api_label=self.LABEL,
-                )
-                timeout = _timeout_from_env(HTTP_TIMEOUT_ENV, DEFAULT_HTTP_TIMEOUT)
-                http = google_auth_httplib2.AuthorizedHttp(
-                    self._credentials, http=_new_http(timeout)
-                )
                 try:
+                    # google-auth raises ValueError for a key with missing fields or a
+                    # bad PEM; its message names the problem, never the key.
+                    self._credentials = load_service_account_credentials(
+                        credentials_json=self._credentials_json,
+                        credentials_path=self._credentials_path,
+                        scopes=self.SCOPES,
+                        api_label=self.LABEL,
+                    )
+                    timeout = _timeout_from_env(HTTP_TIMEOUT_ENV, DEFAULT_HTTP_TIMEOUT)
+                    http = google_auth_httplib2.AuthorizedHttp(
+                        self._credentials, http=_new_http(timeout)
+                    )
                     self._service = build(
                         self.API_NAME, self.API_VERSION, http=http, cache_discovery=False
                     )
+                except PlayStoreClientError:
+                    raise
                 except Exception as e:
                     raise PlayStoreClientError(f"Failed to set up the {self.LABEL}: {e}") from e
+                timeout = _timeout_from_env(UPLOAD_TIMEOUT_ENV, DEFAULT_UPLOAD_TIMEOUT)
+                self._upload_http = google_auth_httplib2.AuthorizedHttp(
+                    self._credentials, http=_new_http(timeout)
+                )
         return self._service
 
     def _call(self, request: Any, what: str, *, changes: bool = False) -> Any:
@@ -96,25 +107,27 @@ class GoogleApiClient:
 
         An upload is never repeated here: Google may have received it.
         """
-        self._get_service()
-        if self._upload_http is None:
-            timeout = _timeout_from_env(UPLOAD_TIMEOUT_ENV, DEFAULT_UPLOAD_TIMEOUT)
-            self._upload_http = google_auth_httplib2.AuthorizedHttp(
-                self._credentials, http=_new_http(timeout)
-            )
+        self._get_service()  # also builds the upload transport, under the build lock
 
         def send() -> Any:
-            with self._lock:
+            with self._upload_lock:
                 return _execute_once(request, upload_http=self._upload_http)
 
         try:
-            return _run_with_backoff(send, retry_server_errors=False, retry_connection_errors=False)
+            answer = _run_with_backoff(
+                send, retry_server_errors=False, retry_connection_errors=False
+            )
         except HttpError as e:
             if not _outcome_unknown(e):
                 raise PlayStoreClientError(f"Failed to {what}: {_http_error_detail(e)}") from e
             raise _UnknownOutcomeError(e) from e
         except _NETWORK_ERRORS as e:
+            if not _outcome_unknown(e):  # it never left this machine
+                raise PlayStoreClientError(f"Failed to {what}: {_failure_reason(e)}") from e
             raise _UnknownOutcomeError(e) from e
+        if not isinstance(answer, dict):
+            raise _UnknownOutcomeError(MalformedAnswerError("malformed answer, not an object"))
+        return answer
 
 
 def page_size(max_results: int, limit: int) -> int:

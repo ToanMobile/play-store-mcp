@@ -12,7 +12,7 @@ import re
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from play_store_mcp.client import PlayStoreClientError
 from play_store_mcp.google_api import GoogleApiClient, page_size, segment
@@ -20,7 +20,8 @@ from play_store_mcp.text_safety import clean_json
 
 TEST_LAB_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 MAX_DEVICES = 50
-MAX_TIMEOUT_SECONDS = 3600  # physical devices; virtual ones allow more, Google says which
+# Google allows 60 minutes on virtual devices and 45 on physical ones, and refuses more.
+MAX_TIMEOUT_SECONDS = 3600
 _GCS = re.compile(r"gs://[a-z0-9][a-z0-9._-]{1,220}[a-z0-9](/[^\s]*)?")
 
 
@@ -31,6 +32,13 @@ class Device(BaseModel):
 
     model: str = Field(..., description="Model id, e.g. 'oriole' or 'MediumPhone.arm'")
     version: str = Field(..., description="Android version id of that model, e.g. '33'")
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _version_text(cls, value: Any) -> Any:
+        """A model often sends 33 for "33"."""
+        return str(value) if isinstance(value, int) and not isinstance(value, bool) else value
+
     locale: str = Field("en", description="Locale, e.g. 'en' or 'vi'")
     orientation: Literal["portrait", "landscape"] = "portrait"
 
@@ -84,7 +92,7 @@ def matrix_body(
         spec = {"androidInstrumentationTest": {**app_field, "testApk": _file(test_apk)}}
     spec["testTimeout"] = f"{timeout_seconds}s"
     return {
-        "projectId": project_id,
+        "projectId": segment(project_id, "project_id"),
         "testSpecification": spec,
         "environmentMatrix": {
             "androidDeviceList": {

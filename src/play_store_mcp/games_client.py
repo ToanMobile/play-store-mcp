@@ -183,7 +183,7 @@ class GamesClient(GoogleApiClient):
         return {
             f"{kind}s": clean_json(items[:limit]),
             "count": min(len(items), limit),
-            "truncated": bool(token),
+            "truncated": bool(token) or len(items) > limit,
         }
 
     def get(self, kind: Kind, item_id: str) -> dict[str, Any]:
@@ -208,6 +208,20 @@ class GamesClient(GoogleApiClient):
         self._call(request, f"delete the {kind}", changes=True)
 
 
+def _editable(current: dict[str, Any]) -> dict[str, Any]:
+    """``current`` without the read-only ``published``; a missing draft starts as its copy.
+
+    Without a draft, an update would otherwise send one with only the changed field
+    and lose the names and descriptions.
+    """
+    body = {key: copy.deepcopy(value) for key, value in current.items() if key != "published"}
+    if not body.get("draft"):
+        body["draft"] = copy.deepcopy(current.get("published") or {})
+        for read_only in ("iconUrl", "sortRank"):
+            body["draft"].pop(read_only, None)
+    return body
+
+
 def changed_achievement(
     current: dict[str, Any],
     *,
@@ -221,9 +235,9 @@ def changed_achievement(
 
     ``published`` is read-only and stays out of the update.
     """
-    body = {key: copy.deepcopy(value) for key, value in current.items() if key != "published"}
+    body = _editable(current)
     unchanged = copy.deepcopy(body)
-    draft = body.setdefault("draft", {})
+    draft = body["draft"]
     if name is not None:
         draft["name"] = localized(name, "name")
     if description is not None:
@@ -254,12 +268,19 @@ def changed_leaderboard(
 
     ``published`` is read-only and stays out of the update.
     """
-    body = {key: copy.deepcopy(value) for key, value in current.items() if key != "published"}
+    body = _editable(current)
     unchanged = copy.deepcopy(body)
-    draft = body.setdefault("draft", {})
+    draft = body["draft"]
     if name is not None:
         draft["name"] = localized(name, "name")
     if format_ is not None:
+        old = draft.get("scoreFormat") or {}
+        if (
+            old.get("numberFormatType") == format_["numberFormatType"] == "NUMERIC"
+            and "suffix" in old
+        ):
+            # Only the type, decimals and currency are given here; keep the suffix.
+            format_ = {**format_, "suffix": old["suffix"]}
         draft["scoreFormat"] = format_
     if score_order is not None:
         body["scoreOrder"] = _choice(score_order, SCORE_ORDERS, "score_order")
