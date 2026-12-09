@@ -599,8 +599,11 @@ reads only files inside `PLAY_STORE_MCP_UPLOAD_DIR`, as the Play uploads do.
 | `testlab_get_test` | State and outcome per device, with the results link |
 | `testlab_cancel_test` | Cancel the devices that have not finished |
 
-The app and test APK must already be in Cloud Storage (`gsutil cp app.apk gs://bucket/...`);
-results go to a `gs://bucket/folder/`. Enable the **Cloud Testing API** and **Cloud Tool
+The app and test APK are either in Cloud Storage (`app_gcs_path`, `test_apk_gcs_path`) or on
+this machine (`app_file_path`, `test_apk_file_path`). A local file is uploaded only after the
+confirmation, to `<results folder>inputs/<sha256>/<name>`: an identical file already there is
+reused and nothing is overwritten. Over HTTP, local files are read only from
+`PLAY_STORE_MCP_UPLOAD_DIR`. Results go to a `gs://bucket/folder/`. Enable the **Cloud Testing API** and **Cloud Tool
 Results API**, and grant **Firebase Test Lab Admin** plus access to that bucket.
 
 ### Deleting BigQuery rows

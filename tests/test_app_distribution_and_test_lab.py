@@ -393,3 +393,191 @@ async def test_get_and_cancel(test_lab):
     cancelled = await _call("testlab_cancel_test", project_id="p", matrix_id="matrix-1")
     assert cancelled == {"success": True, "state": "CANCELLED"}
     assert http.path(1) == "/v1/projects/p/testMatrices/matrix-1:cancel"
+
+
+# --- local files go to Cloud Storage first --------------------------------------------
+
+
+@pytest.fixture
+def test_lab_with_storage(monkeypatch):
+    def install(*script: Any) -> RecordingHttp:
+        http = RecordingHttp(*script)
+        client = test_lab_client.TestLabClient(credentials_json={"type": "service_account"})
+        client._service = service("testing", "v1", http)
+        client._storage_service = service("storage", "v1", http)
+        client._upload_http = http
+        monkeypatch.setattr(server, "READ_ONLY", False)
+        monkeypatch.setattr(server, "get_test_lab_client_from_context", lambda: client)
+        return http
+
+    return install
+
+
+def _md5(data: bytes) -> str:
+    import base64
+    import hashlib
+
+    return base64.b64encode(hashlib.md5(data).digest()).decode()  # noqa: S324
+
+
+def _local_arguments(build_file: str, **change: Any) -> dict[str, Any]:
+    return {
+        "project_id": "p",
+        "app_file_path": build_file,
+        "devices": [DEVICE],
+        "results_gcs_path": "gs://bkt/r/",
+        **change,
+    }
+
+
+async def test_a_local_app_is_uploaded_only_after_confirmation(test_lab_with_storage, build_file):
+    import hashlib
+    from pathlib import Path
+
+    digest = hashlib.sha256(Path(build_file).read_bytes()).hexdigest()
+    where = f"gs://bkt/r/inputs/{digest[:16]}/app-release.apk"
+    http = test_lab_with_storage((200, {"name": "x"}), (200, MATRIX))
+    arguments = _local_arguments(build_file)
+
+    first = await _call("testlab_run_test", **arguments)
+    assert first["confirmation_required"] is True
+    assert first["preview"]["app"] == where
+    [upload] = first["preview"]["upload_first"]
+    assert upload["to"] == where
+    assert upload["size_bytes"] == Path(build_file).stat().st_size
+    assert http.requests == []
+
+    second = await _call("testlab_run_test", **arguments, confirm_token=first["confirm_token"])
+    assert second["success"] is True
+    assert second["uploaded"] == [{"file": "app-release.apk", "to": where, "uploaded": True}]
+    assert http.methods == ["POST", "POST"]
+    assert http.path(0) == "/upload/storage/v1/b/bkt/o"
+    assert http.query(0)["name"] == [where.removeprefix("gs://bkt/")]
+    assert http.query(0)["ifGenerationMatch"] == ["0"]  # never overwrites
+    assert http.path(1) == "/v1/projects/p/testMatrices"
+    spec = http.bodies[1]["testSpecification"]["androidRoboTest"]
+    assert spec == {"appApk": {"gcsPath": where}}
+
+
+async def test_both_local_apks_of_an_instrumentation_test_are_uploaded(
+    test_lab_with_storage, build_file, tmp_path
+):
+    test_apk = tmp_path / "app-debug-androidTest.apk"
+    test_apk.write_bytes(b"the tests")
+    http = test_lab_with_storage((200, {}), (200, {}), (200, MATRIX))
+    arguments = _local_arguments(
+        build_file, test_type="instrumentation", test_apk_file_path=str(test_apk)
+    )
+    token = (await _call("testlab_run_test", **arguments))["confirm_token"]
+    result = await _call("testlab_run_test", **arguments, confirm_token=token)
+    assert [u["file"] for u in result["uploaded"]] == [
+        "app-release.apk",
+        "app-debug-androidTest.apk",
+    ]
+    spec = http.bodies[2]["testSpecification"]["androidInstrumentationTest"]
+    assert spec["testApk"]["gcsPath"].endswith("/app-debug-androidTest.apk")
+    assert spec["appApk"]["gcsPath"].endswith("/app-release.apk")
+
+
+async def test_the_same_file_already_there_is_used_not_uploaded_again(
+    test_lab_with_storage, build_file
+):
+    from pathlib import Path
+
+    same = {"md5Hash": _md5(Path(build_file).read_bytes())}
+    http = test_lab_with_storage((412, {}), (200, same), (200, MATRIX))
+    arguments = _local_arguments(build_file)
+    token = (await _call("testlab_run_test", **arguments))["confirm_token"]
+    result = await _call("testlab_run_test", **arguments, confirm_token=token)
+    assert result["success"] is True
+    assert result["uploaded"][0]["uploaded"] is False
+    assert http.methods == ["POST", "GET", "POST"]
+
+
+async def test_a_file_changed_during_the_upload_is_not_tested(test_lab_with_storage, build_file):
+    http = test_lab_with_storage((200, {"md5Hash": _md5(b"changed")}), (200, MATRIX))
+    arguments = _local_arguments(build_file)
+    token = (await _call("testlab_run_test", **arguments))["confirm_token"]
+    result = await _call("testlab_run_test", **arguments, confirm_token=token)
+    assert "changed after the confirmation" in result["error"]
+    assert http.methods == ["POST"]
+
+
+async def test_another_file_at_the_place_is_not_overwritten_or_tested(
+    test_lab_with_storage, build_file
+):
+    http = test_lab_with_storage((412, {}), (200, {"md5Hash": _md5(b"other")}))
+    arguments = _local_arguments(build_file)
+    token = (await _call("testlab_run_test", **arguments))["confirm_token"]
+    result = await _call("testlab_run_test", **arguments, confirm_token=token)
+    assert "other content" in result["error"]
+    assert "not started" in result["not_done"]
+    assert http.methods == ["POST", "GET"]
+
+
+async def test_an_upload_without_a_clear_answer_is_sent_once_and_no_test_starts(
+    test_lab_with_storage, build_file
+):
+    http = test_lab_with_storage(ConnectionResetError("gone"))
+    arguments = _local_arguments(build_file)
+    token = (await _call("testlab_run_test", **arguments))["confirm_token"]
+    result = await _call("testlab_run_test", **arguments, confirm_token=token)
+    assert "may have been applied" in result["error"]
+    assert result["failed_step"].startswith("upload ")
+    assert http.methods == ["POST"]
+
+
+async def test_a_file_changed_after_the_preview_needs_a_new_confirmation(
+    test_lab_with_storage, build_file
+):
+    from pathlib import Path
+
+    http = test_lab_with_storage((200, {}), (200, MATRIX))
+    arguments = _local_arguments(build_file)
+    token = (await _call("testlab_run_test", **arguments))["confirm_token"]
+    Path(build_file).write_bytes(b"a different build")
+    result = await _call("testlab_run_test", **arguments, confirm_token=token)
+    assert "confirm_token is not valid" in result["error"]
+    assert http.requests == []
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"app_gcs_path": "gs://bkt/app.apk"}, "Give one of app_gcs_path and app_file_path"),
+        ({"app_file_path": None}, "Give one of app_gcs_path and app_file_path"),
+        ({"app_file_path": "/no/such/app.apk"}, "there is no file"),
+        ({"app_file_path": "/no/such/app.zip"}, ".apk or .aab"),
+        (
+            {
+                "test_type": "instrumentation",
+                "test_apk_gcs_path": "gs://bkt/t.apk",
+                "test_apk_file_path": "/no/such/t.apk",
+            },
+            "Give one of test_apk_gcs_path and test_apk_file_path",
+        ),
+        ({"results_gcs_path": "/local/results/"}, "results_gcs_path"),
+    ],
+)
+async def test_local_file_input_is_checked_before_a_preview(
+    test_lab_with_storage, build_file, change, message
+):
+    http = test_lab_with_storage((200, MATRIX))
+    arguments = {k: v for k, v in _local_arguments(build_file, **change).items() if v is not None}
+    result = await _call("testlab_run_test", **arguments)
+    assert message in result["error"]
+    assert "confirm_token" not in result
+    assert http.requests == []
+
+
+async def test_over_http_a_local_file_must_be_in_the_upload_folder(
+    test_lab_with_storage, build_file, monkeypatch, tmp_path
+):
+    allowed = tmp_path / "uploads"
+    allowed.mkdir()
+    monkeypatch.setenv("PLAY_STORE_MCP_HTTP_MODE", "1")
+    monkeypatch.setenv("PLAY_STORE_MCP_UPLOAD_DIR", str(allowed))
+    http = test_lab_with_storage((200, MATRIX))
+    result = await _call("testlab_run_test", **_local_arguments(build_file))
+    assert "PLAY_STORE_MCP_UPLOAD_DIR" in result["error"]
+    assert http.requests == []

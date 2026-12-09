@@ -160,8 +160,10 @@ They need the role **Firebase App Distribution Admin**. `app_id` is the Firebase
 
 ## Firebase Test Lab Tools
 
-They need **Firebase Test Lab Admin** and access to the Cloud Storage bucket. Files must be in
-Cloud Storage already.
+They need **Firebase Test Lab Admin** and access to the Cloud Storage bucket. The app and test
+APK are `gs://` paths, or files on this machine (`app_file_path`, `test_apk_file_path`) that are
+uploaded after the confirmation to `<results folder>inputs/<sha256>/<name>`; an identical file
+already there is reused, and nothing is overwritten.
 
 | Tool | Description |
 |---|---|

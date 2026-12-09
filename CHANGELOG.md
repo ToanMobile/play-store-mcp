@@ -44,7 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and groups. Removing testers and deleting releases or groups need a `confirm_token`. Over
   HTTP an upload reads only from `PLAY_STORE_MCP_UPLOAD_DIR`.
 - Firebase Test Lab: device catalog, run a Robo or instrumentation test (billed, so it needs a
-  `confirm_token`), read and cancel it.
+  `confirm_token`), read and cancel it. The app and test APK can be files on this machine:
+  after the confirmation they are uploaded next to the results, keyed by their SHA-256, never
+  overwriting an object.
 - The opt-in failure log removes e-mail addresses from arguments, as it removes tokens.
 
 ### Fixed (fork) — Play tools hid data or sent the wrong thing

@@ -1,20 +1,35 @@
 """Firebase Test Lab (Cloud Testing API): run Robo or instrumentation tests on devices.
 
-The app and test files must already be in Cloud Storage (gs://...), and results are
-written to a gs:// folder; the service account needs the roles Firebase Test Lab
-Admin and Storage Object Admin on that bucket, in a project with the Cloud Testing
-and Cloud Tool Results APIs enabled. Tests on physical devices are billed.
+The app and test files are in Cloud Storage (gs://...), or are local files that are
+uploaded next to the results first, to ``<results folder>inputs/<sha256>/<name>``.
+Results are written to a gs:// folder; the service account needs the roles Firebase
+Test Lab Admin and Storage Object Admin on that bucket, in a project with the Cloud
+Testing and Cloud Tool Results APIs enabled. Tests on physical devices are billed.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import re
 import uuid
+from pathlib import Path
 from typing import Any, Literal
 
+import google_auth_httplib2
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from play_store_mcp.client import PlayStoreClientError
+from play_store_mcp.client import (
+    DEFAULT_HTTP_TIMEOUT,
+    HTTP_TIMEOUT_ENV,
+    PlayStoreClientError,
+    _new_http,
+    _timeout_from_env,
+    confine_upload_path,
+)
 from play_store_mcp.google_api import GoogleApiClient, page_size, segment
 from play_store_mcp.text_safety import clean_json
 
@@ -49,6 +64,50 @@ def gcs_path(value: str, field: str, *, folder: bool = False) -> str:
         shape = "gs://bucket/folder/" if folder else "gs://bucket/path/app.apk"
         raise PlayStoreClientError(f"{field} must be a Cloud Storage path like {shape}")
     return value
+
+
+_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
+_READ_BLOCK = 1024 * 1024
+
+
+class LocalFile(BaseModel):
+    """A local file to upload before the test, and where it goes."""
+
+    path: str
+    size_bytes: int
+    sha256: str
+    md5: str
+    to: str
+
+
+def local_file(file_path: str, field: str, results_gcs_path: str, *, apk_only: bool) -> LocalFile:
+    """Check a local app or test file and name its place in the results bucket.
+
+    The place depends on the content, so the same build is uploaded once and a
+    changed file goes somewhere else.
+    """
+    path = Path(confine_upload_path(str(Path(file_path).expanduser())))
+    allowed = (".apk",) if apk_only else (".apk", ".aab")
+    if path.suffix.lower() not in allowed:
+        raise PlayStoreClientError(f"{field} must be an {' or '.join(allowed)} file")
+    if not path.is_file():
+        raise PlayStoreClientError(f"{field}: there is no file at {file_path[:300]}")
+    sha256, md5 = hashlib.sha256(), hashlib.md5()  # noqa: S324 — compared with GCS md5Hash
+    size = 0
+    with path.open("rb") as stream:
+        while block := stream.read(_READ_BLOCK):
+            sha256.update(block)
+            md5.update(block)
+            size += len(block)
+    folder = gcs_path(results_gcs_path, "results_gcs_path", folder=True)
+    name = _UNSAFE_NAME.sub("_", path.name)
+    return LocalFile(
+        path=str(path),
+        size_bytes=size,
+        sha256=sha256.hexdigest(),
+        md5=base64.b64encode(md5.digest()).decode(),
+        to=f"{folder}inputs/{sha256.hexdigest()[:16]}/{name}",
+    )
 
 
 def _file(path: str) -> dict[str, Any]:
@@ -154,6 +213,14 @@ class TestLabClient(GoogleApiClient):
     SCOPES = TEST_LAB_SCOPES
     LABEL = "Cloud Testing API (Firebase Test Lab)"
 
+    def __init__(
+        self,
+        credentials_path: str | None = None,
+        credentials_json: str | dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(credentials_path, credentials_json)
+        self._storage_service: Any = None
+
     def devices(
         self,
         project_id: str,
@@ -201,6 +268,55 @@ class TestLabClient(GoogleApiClient):
                 ]
             ),
         }
+
+    def _storage(self) -> Any:
+        """Cloud Storage over the same key; cloud-platform covers writing objects."""
+        self._get_service()  # loads the key
+        with self._build_lock:
+            if self._storage_service is None:
+                timeout = _timeout_from_env(HTTP_TIMEOUT_ENV, DEFAULT_HTTP_TIMEOUT)
+                http = google_auth_httplib2.AuthorizedHttp(
+                    self._credentials, http=_new_http(timeout)
+                )
+                try:
+                    self._storage_service = build("storage", "v1", http=http, cache_discovery=False)
+                except Exception as e:
+                    raise PlayStoreClientError(f"Failed to set up Cloud Storage: {e}") from e
+        return self._storage_service
+
+    def upload(self, file: LocalFile) -> dict[str, Any]:
+        """Put ``file`` at its place, unless an identical object is there already.
+
+        Nothing is overwritten: the upload is refused by Google if the object
+        exists, and the existing one is used only if its MD5 is the file's.
+        """
+        bucket, _, name = file.to.removeprefix("gs://").partition("/")
+        objects = self._storage().objects()
+        request = objects.insert(
+            bucket=bucket,
+            name=name,
+            ifGenerationMatch=0,
+            # One request, sent once: a resumed upload could not be told apart
+            # from a second one.
+            media_body=MediaFileUpload(file.path, mimetype="application/octet-stream"),
+        )
+        try:
+            stored = self._upload(request, f"upload {Path(file.path).name} to Cloud Storage")
+        except PlayStoreClientError as e:
+            if not isinstance(e.__cause__, HttpError) or e.__cause__.resp.status != 412:
+                raise
+            existing = self._call(objects.get(bucket=bucket, object=name), "read the uploaded file")
+            if existing.get("md5Hash") != file.md5:
+                raise PlayStoreClientError(
+                    f"{file.to} exists with other content; nothing was overwritten"
+                ) from e
+            return {"file": Path(file.path).name, "to": file.to, "uploaded": False}
+        if stored.get("md5Hash", file.md5) != file.md5:
+            raise PlayStoreClientError(
+                f"{Path(file.path).name} changed after the confirmation; {file.to} does not "
+                "hold the confirmed file, so the test was not started"
+            )
+        return {"file": Path(file.path).name, "to": file.to, "uploaded": True}
 
     def run(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
         # The same requestId lets Google drop a repeated create instead of billing it twice.

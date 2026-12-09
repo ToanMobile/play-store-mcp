@@ -7032,40 +7032,63 @@ def testlab_list_devices(
 @mcp.tool(annotations=_WRITE_TOOL)
 def testlab_run_test(
     project_id: str,
-    app_gcs_path: str,
     devices: list[Device],
     results_gcs_path: str,
+    app_gcs_path: str | None = None,
+    app_file_path: str | None = None,
     test_type: Literal["robo", "instrumentation"] = "robo",
     test_apk_gcs_path: str | None = None,
+    test_apk_file_path: str | None = None,
     timeout_seconds: int = 900,
     confirm_token: str | None = None,
 ) -> dict[str, Any]:
     """Start a Firebase Test Lab test of an app on one or more devices. Two calls.
 
     Test Lab bills device time beyond the free quota, more for physical devices. The
-    first call starts nothing: it shows the test and a confirm_token; call again with
-    it only if the user agrees. Follow the test with testlab_get_test.
+    first call starts nothing and uploads nothing: it shows the test, the local files
+    to upload and a confirm_token; call again with it only if the user agrees. Then
+    local files go to <results_gcs_path>inputs/<sha256>/<name> (an identical one
+    already there is used, nothing is overwritten) and the test starts. Follow it
+    with testlab_get_test.
 
     Args:
         project_id: Google Cloud / Firebase project id that runs and pays for the test
-        app_gcs_path: The app in Cloud Storage, gs://bucket/path/app.apk (or .aab)
         devices: [{"model": "oriole", "version": "33", "locale": "en",
             "orientation": "portrait"}], ids from testlab_list_devices
         results_gcs_path: Cloud Storage folder for results, gs://bucket/folder/
+        app_gcs_path: The app in Cloud Storage, gs://bucket/path/app.apk (or .aab)
+        app_file_path: Or the app on this machine (.apk or .aab), uploaded first
         test_type: "robo" (Google explores the app) or "instrumentation"
         test_apk_gcs_path: The androidTest APK, only and always for instrumentation
+        test_apk_file_path: Or the androidTest APK on this machine, uploaded first
         timeout_seconds: Per device, 60-3600 (default 900); at most 2700 on physical devices
         confirm_token: Token from the first call, valid once for 10 minutes
     """
     if blocked := _read_only_block("testlab_run_test"):
         return blocked
 
+    def _source(gcs: str | None, file: str | None, field: str, *, apk_only: bool) -> Any:
+        if (gcs is None) == (file is None):
+            if gcs is None and field == "test_apk":
+                return None
+            raise PlayStoreClientError(f"Give one of {field}_gcs_path and {field}_file_path")
+        if file is None:
+            return gcs
+        return test_lab_client.local_file(
+            file, f"{field}_file_path", results_gcs_path, apk_only=apk_only
+        )
+
     def _run() -> dict[str, Any]:
+        app = _source(app_gcs_path, app_file_path, "app", apk_only=False)
+        test_apk = _source(test_apk_gcs_path, test_apk_file_path, "test_apk", apk_only=True)
+        local = [f for f in (app, test_apk) if isinstance(f, test_lab_client.LocalFile)]
         body = test_lab_client.matrix_body(
             project_id,
             test_type=test_type,
-            app_gcs_path=app_gcs_path,
-            test_apk_gcs_path=test_apk_gcs_path,
+            app_gcs_path=app.to if isinstance(app, test_lab_client.LocalFile) else app,
+            test_apk_gcs_path=(
+                test_apk.to if isinstance(test_apk, test_lab_client.LocalFile) else test_apk
+            ),
             devices=devices,
             results_gcs_path=results_gcs_path,
             timeout_seconds=timeout_seconds,
@@ -7076,13 +7099,37 @@ def testlab_run_test(
             "devices": [device.model_dump() for device in devices],
             "timeout_seconds_per_device": timeout_seconds,
             "most_device_minutes": len(devices) * -(-timeout_seconds // 60),
-            "app": app_gcs_path,
+            "app": app.to if isinstance(app, test_lab_client.LocalFile) else app,
             "results": results_gcs_path,
         }
-        pending = _confirm("testlab_run_test", body, confirm_token, lambda: preview)
+        if local:
+            preview["upload_first"] = [
+                {"file": f.path, "size_bytes": f.size_bytes, "to": f.to} for f in local
+            ]
+        # The hashes bind the token to the files' content as they are now.
+        subject = {"body": body, "files": [f.model_dump() for f in local]}
+        pending = _confirm("testlab_run_test", subject, confirm_token, lambda: preview)
         if pending is not None:
             return pending
-        return {"success": True, **get_test_lab_client_from_context().run(project_id, body)}
+        client = get_test_lab_client_from_context()
+        uploaded: list[dict[str, Any]] = []
+        for f in local:
+            try:
+                uploaded.append(client.upload(f))
+            except PlayStoreClientError as e:
+                return {
+                    "error": str(e),
+                    "failed_step": f"upload {f.path}",
+                    "uploaded": uploaded,
+                    "not_done": "the test was not started. Asking again is safe: a file "
+                    "that arrived whole is used, not uploaded twice",
+                }
+        if not uploaded:
+            return {"success": True, **client.run(project_id, body)}
+        try:
+            return {"success": True, **client.run(project_id, body), "uploaded": uploaded}
+        except PlayStoreClientError as e:
+            return {"error": str(e), "failed_step": "start the test", "uploaded": uploaded}
 
     return _report_errors(_run)
 
