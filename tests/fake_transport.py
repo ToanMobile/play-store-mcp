@@ -55,3 +55,26 @@ def publisher(http: FakeHttp) -> Any:
 
 def reporting(http: FakeHttp) -> Any:
     return build("playdeveloperreporting", "v1beta1", http=http, cache_discovery=False)
+
+
+class RecordingHttp(FakeHttp):
+    """A FakeHttp that also keeps each request's JSON body (None without one) and headers."""
+
+    def __init__(self, *script: Any) -> None:
+        super().__init__(*script)
+        self.bodies: list[Any] = []
+        self.headers: list[dict[str, str]] = []
+
+    def request(self, uri: str, method: str = "GET", **kwargs: Any) -> tuple[Any, bytes]:
+        body = kwargs.get("body")
+        try:
+            self.bodies.append(json.loads(body) if body else None)
+        except (TypeError, ValueError):
+            self.bodies.append(body)
+        self.headers.append(dict(kwargs.get("headers") or {}))
+        return super().request(uri, method)
+
+
+def service(api: str, version: str, http: FakeHttp) -> Any:
+    """Any API built from its bundled discovery document over ``http``."""
+    return build(api, version, http=http, cache_discovery=False)

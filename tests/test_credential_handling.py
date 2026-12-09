@@ -24,12 +24,16 @@ from starlette.requests import Request
 
 from play_store_mcp import server
 from play_store_mcp.analytics_client import AnalyticsDataClient
+from play_store_mcp.app_distribution_client import AppDistributionClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import PlayStoreClient, PlayStoreClientError
 from play_store_mcp.crashlytics_client import CrashlyticsClient
 from play_store_mcp.credentials import load_service_account_credentials
+from play_store_mcp.games_client import GamesClient
+from play_store_mcp.integrity_client import IntegrityClient
 from play_store_mcp.remote_config_client import RemoteConfigClient
 from play_store_mcp.reporting_client import ReportingClient
+from play_store_mcp.test_lab_client import TestLabClient
 
 KEY_MARKER = "SUPERSECRETKEYMATERIAL"  # nosec B105 — test sentinel, not a credential
 
@@ -130,7 +134,13 @@ RESOLVERS: list[tuple[str, Any]] = [
     ("get_remote_config_client_from_context", RemoteConfigClient),
     ("get_analytics_client_from_context", AnalyticsDataClient),
     ("get_gcs_reports_client_from_context", _GCS_REPORTS_CLIENT),
+    ("get_integrity_client_from_context", IntegrityClient),
+    ("get_games_client_from_context", GamesClient),
+    ("get_app_distribution_client_from_context", AppDistributionClient),
+    ("get_test_lab_client_from_context", TestLabClient),
 ]
+
+NEW_API_KEYS = ["integrity_client", "games_client", "app_distribution_client", "test_lab_client"]
 
 
 @pytest.mark.parametrize(("resolver_name", "expected_type"), RESOLVERS)
@@ -156,7 +166,8 @@ def test_resolver_uses_per_request_credentials(
             ],
             ambient,
         )
-        | {"analytics_client": ambient, "gcs_reports_client": ambient},
+        | {"analytics_client": ambient, "gcs_reports_client": ambient}
+        | dict.fromkeys(NEW_API_KEYS, ambient),
     )
     with patch(
         "play_store_mcp.server.get_http_headers",
@@ -189,7 +200,8 @@ def test_resolver_falls_back_to_shared_client_without_headers(
             ],
             ambient,
         )
-        | {"analytics_client": ambient, "gcs_reports_client": ambient},
+        | {"analytics_client": ambient, "gcs_reports_client": ambient}
+        | dict.fromkeys(NEW_API_KEYS, ambient),
     )
     with patch("play_store_mcp.server.get_http_headers", return_value={}):
         assert getattr(server, resolver_name)() is ambient
@@ -214,6 +226,7 @@ async def test_credentials_rotation_replaces_every_cached_client(
         "remote_config_client",
         "analytics_client",
         "gcs_reports_client",
+        *NEW_API_KEYS,
     ]
     monkeypatch.setattr(
         server, "_shared_state", dict.fromkeys(cached, stale) | {"credentials_updated": False}
@@ -243,6 +256,10 @@ CLIENTS = [
     BigQueryClient,
     AnalyticsDataClient,
     _GCS_REPORTS_CLIENT,
+    IntegrityClient,
+    GamesClient,
+    AppDistributionClient,
+    TestLabClient,
 ]
 
 

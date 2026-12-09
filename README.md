@@ -30,6 +30,10 @@ An MCP (Model Context Protocol) server that connects to the Google Play Develope
 - 👥 **Tester Management** — Add and manage testers for testing tracks
 - ⭐ **Review Management** — Fetch and reply to user reviews
 - 🔥 **Crashlytics Issue Management** — Close Firebase crash and ANR issues after they are fixed
+- 🛡️ **Play Integrity** — Decode integrity verdicts on the server
+- 🎮 **Play Games Services** — Manage achievements and leaderboards
+- 📲 **Firebase App Distribution** — Upload builds and manage testers and groups
+- 🧪 **Firebase Test Lab** — Run Robo and instrumentation tests on real and virtual devices
 - 💳 **Subscription Management** — List subscriptions and check purchase status
 - 🛒 **In-App Products** — List and manage in-app products
 - 📦 **Expansion Files** — Manage APK expansion files for large apps
@@ -523,6 +527,81 @@ Enable the **Firebase Remote Config API** and grant the service account
 **Firebase Remote Config Admin** (`roles/cloudconfig.admin`), or
 **Viewer** for reading only. A change keeps everything that is not named, and is
 refused if somebody published in between.
+
+### Subscription plan transitions and offer targeting
+
+| Tool | Description |
+| --- | --- |
+| `schedule_subscription_plan_transition` | Move a subscriber to the base plan's transition target at a renewal on or after a time. `tentative` can be cancelled; `definite` cannot and needs a `confirm_token` |
+| `cancel_subscription_plan_transition` | Cancel a tentative transition that has not happened |
+| `activate_subscription_offer_targeting` / `deactivate_subscription_offer_targeting` | Make one subscriber eligible for a discounted offer, or stop it |
+
+Google added these methods in December 2026; the discovery document bundled with
+google-api-python-client does not have them yet, so the server builds the four requests
+itself. The plan a subscriber moves to is the transition target of their base plan,
+set in Play Console.
+
+### Play Integrity
+
+| Tool | Description |
+| --- | --- |
+| `decode_integrity_token` | Decode a token the app received and return the verdicts (changes nothing) |
+| `decode_pc_integrity_token` | The same for Google Play Games for PC |
+| `write_device_recall` | Store the three recall bits for the device a token came from; needs a `confirm_token`. Google offers it only to partners in its early access program |
+
+The service account must belong to the Cloud project linked to the app in Play Console
+(Test and release > App integrity), with the **Play Integrity API** enabled there. A
+service account of another project gets 403. Tokens are never returned or logged.
+
+### Play Games Services (achievements and leaderboards)
+
+| Tool | Description |
+| --- | --- |
+| `list_game_achievements` / `get_game_achievement` | Draft and published achievements |
+| `create_game_achievement` / `update_game_achievement` | Create or change a draft; names and descriptions per language |
+| `delete_game_achievement` | Delete one that was never published; needs a `confirm_token` |
+| `list_game_leaderboards` / `get_game_leaderboard` | Draft and published leaderboards |
+| `create_game_leaderboard` / `update_game_leaderboard` | Score order, format (numeric, time, currency) and limits |
+| `delete_game_leaderboard` | Delete one that was never published; needs a `confirm_token` |
+
+`application_id` is the Play Games Services project ID (Play Console > Play Games
+Services > Setup and management > Configuration), not the package name. Changes are
+drafts until the game's Play Games Services changes are published in Play Console. The
+service account uses the Play Developer scope and needs Play Console permission to
+manage the game's Play Games Services configuration. Resetting player progress and
+hiding players (the Management API) need a user's own sign-in and are not included.
+
+### Firebase App Distribution
+
+| Tool | Description |
+| --- | --- |
+| `appdist_list_releases` | Releases with versions, notes, tester counts and links |
+| `appdist_upload_release` | Upload an APK or AAB, then optionally set notes and invite testers or groups |
+| `appdist_get_upload_status` | Check an upload that was still processing |
+| `appdist_distribute_release` / `appdist_update_release_notes` | Invite testers or groups; change the notes |
+| `appdist_delete_releases` | Delete releases; needs a `confirm_token` |
+| `appdist_list_feedback` | What testers reported for a release |
+| `appdist_list_testers` / `appdist_add_testers` / `appdist_remove_testers` | Testers of the project; removing needs a `confirm_token` |
+| `appdist_list_groups` / `appdist_create_group` / `appdist_delete_group` | Tester groups; deleting needs a `confirm_token` |
+| `appdist_add_group_members` / `appdist_remove_group_members` | Who is in a group |
+
+Apps are named by their Firebase app ID (`1:<project number>:android:<hash>`); testers
+and groups by the project number. Enable the **Firebase App Distribution API** and grant
+**Firebase App Distribution Admin** (`roles/firebaseappdistro.admin`). Over HTTP, an upload
+reads only files inside `PLAY_STORE_MCP_UPLOAD_DIR`, as the Play uploads do.
+
+### Firebase Test Lab
+
+| Tool | Description |
+| --- | --- |
+| `testlab_list_devices` | Android models and versions Test Lab offers, filtered by form factor or physical/virtual |
+| `testlab_run_test` | Run a Robo or instrumentation test on 1-50 devices; needs a `confirm_token` because device time is billed |
+| `testlab_get_test` | State and outcome per device, with the results link |
+| `testlab_cancel_test` | Cancel the devices that have not finished |
+
+The app and test APK must already be in Cloud Storage (`gsutil cp app.apk gs://bucket/...`);
+results go to a `gs://bucket/folder/`. Enable the **Cloud Testing API** and **Cloud Tool
+Results API**, and grant **Firebase Test Lab Admin** plus access to that bucket.
 
 ### Deleting BigQuery rows
 

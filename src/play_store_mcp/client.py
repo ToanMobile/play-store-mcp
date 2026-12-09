@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import google.auth.exceptions
 import google_auth_httplib2
@@ -29,7 +29,7 @@ from google.oauth2 import (  # noqa: F401 — tests patch play_store_mcp.client.
 )
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.http import HttpRequest, MediaFileUpload, MediaIoBaseDownload
 
 from play_store_mcp.credentials import load_service_account_credentials
 from play_store_mcp.errors import PlayStoreClientError
@@ -671,6 +671,36 @@ def _external_transaction_name(package_name: str, transaction_id: str) -> str:
     _validate_package_name(package_name)
     transaction_id = _path_id(transaction_id, "external_transaction_id")
     return f"applications/{package_name}/externalTransactions/{transaction_id}"
+
+
+def confine_upload_path(source_path: str) -> str:
+    """Validate a local file the server is asked to READ and send to Google.
+
+    With ``PLAY_STORE_MCP_UPLOAD_DIR`` set, the resolved path must stay inside
+    it. Without it, uploads are allowed anywhere only for local (stdio) use:
+    over an HTTP transport a remote caller could otherwise make the server
+    read and exfiltrate any file it can access (e.g. as an "expansion file"),
+    so HTTP mode requires the upload directory to be configured. Every client
+    that uploads a local file goes through here.
+    """
+    base = os.environ.get("PLAY_STORE_MCP_UPLOAD_DIR", "").strip()
+    src_real = os.path.realpath(source_path)
+    if not base:
+        if os.environ.get("PLAY_STORE_MCP_HTTP_MODE") == "1":
+            raise PlayStoreClientError(
+                "Uploads over an HTTP transport require PLAY_STORE_MCP_UPLOAD_DIR "
+                "(the directory the server may read upload files from)"
+            )
+        return source_path
+    base_real = os.path.realpath(base)
+    try:
+        within = os.path.commonpath([base_real, src_real]) == base_real
+    except ValueError:
+        within = False
+    if not within:
+        logger.warning("Blocked upload outside the allowed directory", allowed_dir=base_real)
+        raise PlayStoreClientError("Upload file must be inside PLAY_STORE_MCP_UPLOAD_DIR")
+    return src_real
 
 
 @contextlib.contextmanager
@@ -3017,6 +3047,131 @@ class PlayStoreClient:
                 purchase_token=token,
                 action="revoke",
             )
+
+    def _subscription_v2_request(
+        self, package_name: str, token: str, verb: str, body: dict[str, Any]
+    ) -> HttpRequest:
+        """A POST to ``purchases.subscriptionsv2.<verb>``, built by hand.
+
+        The discovery document bundled with google-api-python-client (revision
+        20260825) predates schedulePlanTransition, cancelPlanTransition and
+        activate/deactivateOfferTargeting, so ``build()`` has no method for them.
+        The request is built as the library builds its own: same transport, model,
+        escaping and method id, so ``_execute`` treats it like any other write.
+        Once the bundled document has them, use
+        the generated subscriptionsv2 methods of the service instead.
+        """
+        _validate_package_name(package_name)
+        if not token:
+            raise PlayStoreClientError("purchase_token must not be empty")
+        service = self._get_service()
+        model = service._model  # noqa: SLF001 — the library's own request model
+        headers, _params, query, payload = model.request({}, {}, {}, body)
+        uri = (
+            f"{service._baseUrl}androidpublisher/v3/applications/{package_name}"  # noqa: SLF001
+            f"/purchases/subscriptionsv2/tokens/{quote(token, safe='')}:{verb}{query}"
+        )
+        return HttpRequest(
+            service._http,  # noqa: SLF001 — the service's authorized transport
+            model.response,
+            uri,
+            method="POST",
+            body=payload,
+            headers=headers,
+            methodId=f"androidpublisher.purchases.subscriptionsv2.{verb.lower()}",
+        )
+
+    def _subscription_v2_action(
+        self,
+        package_name: str,
+        token: str,
+        verb: str,
+        body: dict[str, Any],
+        *,
+        action: str,
+        done: str,
+    ) -> SubscriptionActionResult:
+        self._logger.info("Subscription purchase action", package_name=package_name, action=action)
+        try:
+            answer = self._execute(self._subscription_v2_request(package_name, token, verb, body))
+            return SubscriptionActionResult(
+                success=True,
+                package_name=package_name,
+                purchase_token=token,
+                action=action,
+                message=done,
+                details=clean_json(answer) if isinstance(answer, dict) and answer else None,
+            )
+        except Exception as e:
+            return self._fail_result(
+                SubscriptionActionResult,
+                f"Failed to {action.replace('_', ' ')}",
+                e,
+                package_name=package_name,
+                purchase_token=token,
+                action=action,
+            )
+
+    def schedule_subscription_plan_transition(
+        self,
+        package_name: str,
+        token: str,
+        product_id: str,
+        earliest_time: str,
+        *,
+        definite: bool,
+        etag: str = "",
+    ) -> SubscriptionActionResult:
+        """Schedule the move of ``product_id`` to its new plan at a renewal on or after a time.
+
+        Google picks the plan the product moves to; a tentative move can be
+        cancelled with ``cancel_subscription_plan_transition``, a definite one not.
+        """
+        body: dict[str, Any] = {
+            "productId": product_id,
+            "earliestTransitionEffectiveTime": earliest_time,
+            ("definiteTransition" if definite else "tentativeTransition"): {},
+        }
+        if etag:
+            body["etag"] = etag
+        return self._subscription_v2_action(
+            package_name,
+            token,
+            "schedulePlanTransition",
+            body,
+            action="schedule_plan_transition",
+            done=f"{'Definite' if definite else 'Tentative'} plan transition scheduled",
+        )
+
+    def cancel_subscription_plan_transition(
+        self, package_name: str, token: str, product_id: str, etag: str = ""
+    ) -> SubscriptionActionResult:
+        """Cancel a tentative plan transition of ``product_id`` that has not happened yet."""
+        body: dict[str, Any] = {"productId": product_id}
+        if etag:
+            body["etag"] = etag
+        return self._subscription_v2_action(
+            package_name,
+            token,
+            "cancelPlanTransition",
+            body,
+            action="cancel_plan_transition",
+            done="Plan transition cancelled",
+        )
+
+    def set_subscription_offer_targeting(
+        self, package_name: str, token: str, offer_id: str, *, active: bool
+    ) -> SubscriptionActionResult:
+        """Turn targeting of a discounted offer on or off for this purchase."""
+        verb = "activateOfferTargeting" if active else "deactivateOfferTargeting"
+        return self._subscription_v2_action(
+            package_name,
+            token,
+            verb,
+            {"offerId": offer_id},
+            action="activate_offer_targeting" if active else "deactivate_offer_targeting",
+            done=f"Offer targeting {'activated' if active else 'deactivated'}",
+        )
 
     def get_product_purchase_v2(
         self,
@@ -7124,34 +7279,8 @@ class PlayStoreClient:
             raise PlayStoreClientError(f"Failed to list generated APKs: {e.reason}") from e
 
     def _confine_upload_path(self, source_path: str) -> str:
-        """Validate a local file the server is asked to READ and send to Google.
-
-        With ``PLAY_STORE_MCP_UPLOAD_DIR`` set, the resolved path must stay inside
-        it. Without it, uploads are allowed anywhere only for local (stdio) use:
-        over an HTTP transport a remote caller could otherwise make the server
-        read and exfiltrate any file it can access (e.g. as an "expansion file"),
-        so HTTP mode requires the upload directory to be configured.
-        """
-        base = os.environ.get("PLAY_STORE_MCP_UPLOAD_DIR", "").strip()
-        src_real = os.path.realpath(source_path)
-        if not base:
-            if os.environ.get("PLAY_STORE_MCP_HTTP_MODE") == "1":
-                raise PlayStoreClientError(
-                    "Uploads over an HTTP transport require PLAY_STORE_MCP_UPLOAD_DIR "
-                    "(the directory the server may read upload files from)"
-                )
-            return source_path
-        base_real = os.path.realpath(base)
-        try:
-            within = os.path.commonpath([base_real, src_real]) == base_real
-        except ValueError:
-            within = False
-        if not within:
-            self._logger.warning(
-                "Blocked upload outside the allowed directory", allowed_dir=base_real
-            )
-            raise PlayStoreClientError("Upload file must be inside PLAY_STORE_MCP_UPLOAD_DIR")
-        return src_real
+        """See ``confine_upload_path``."""
+        return confine_upload_path(source_path)
 
     def _confine_download_path(self, destination_path: str) -> str:
         """Validate and canonicalize a download destination.

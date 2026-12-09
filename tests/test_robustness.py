@@ -23,13 +23,17 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 import play_store_mcp.analytics_client as analytics_module
+import play_store_mcp.app_distribution_client as app_distribution_module
 import play_store_mcp.bigquery_client as bigquery_module
 import play_store_mcp.client as client_module
 import play_store_mcp.crashlytics_client as crashlytics_module
+import play_store_mcp.games_client as games_module
 import play_store_mcp.gcs_reports_client as gcs_module
+import play_store_mcp.integrity_client as integrity_module
 import play_store_mcp.reporting_client as reporting_module
 import play_store_mcp.reports as reports_module
 import play_store_mcp.server as server
+import play_store_mcp.test_lab_client as test_lab_module
 from tests.fake_transport import FakeHttp, publisher, reporting
 
 PKG = "com.example.app"
@@ -139,6 +143,41 @@ def test_every_client_reconnects(module, name, method):
     request.execute.side_effect = [BrokenPipeError("gone"), {"ok": 1}]
     assert client._execute(request) == {"ok": 1}
     request.http.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "client_class",
+    [
+        integrity_module.IntegrityClient,
+        games_module.GamesClient,
+        app_distribution_module.AppDistributionClient,
+        test_lab_module.TestLabClient,
+    ],
+)
+def test_new_api_clients_reconnect(client_class):
+    client = client_class(credentials_json={"type": "service_account"})
+    request = MagicMock(method="GET")
+    request.execute.side_effect = [BrokenPipeError("gone"), {"ok": 1}]
+    assert client._call(request, "read") == {"ok": 1}
+    request.http.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "client_class",
+    [
+        integrity_module.IntegrityClient,
+        games_module.GamesClient,
+        app_distribution_module.AppDistributionClient,
+        test_lab_module.TestLabClient,
+    ],
+)
+def test_new_api_clients_send_a_write_once(client_class):
+    client = client_class(credentials_json={"type": "service_account"})
+    request = MagicMock(method="POST")
+    request.execute.side_effect = [BrokenPipeError("gone"), {"ok": 1}]
+    with pytest.raises(client_module.PlayStoreClientError, match="may have been applied"):
+        client._call(request, "change", changes=True)
+    assert request.execute.call_count == 1
 
 
 def test_bucket_client_reconnects():

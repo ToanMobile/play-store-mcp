@@ -597,6 +597,75 @@ WRITE_TOOLS = [
     ),
     ("update_remote_config", {"project_id": "p", "changes": []}),
     ("rollback_remote_config", {"project_id": "p", "version": 1}),
+    (
+        "schedule_subscription_plan_transition",
+        {
+            "package_name": "com.example.app",
+            "purchase_token": "t",
+            "product_id": "p",
+            "earliest_transition_time": "2027-01-01T00:00:00Z",
+        },
+    ),
+    (
+        "cancel_subscription_plan_transition",
+        {"package_name": "com.example.app", "purchase_token": "t", "product_id": "p"},
+    ),
+    (
+        "activate_subscription_offer_targeting",
+        {"package_name": "com.example.app", "purchase_token": "t", "offer_id": "o"},
+    ),
+    (
+        "deactivate_subscription_offer_targeting",
+        {"package_name": "com.example.app", "purchase_token": "t", "offer_id": "o"},
+    ),
+    (
+        "write_device_recall",
+        {
+            "package_name": "com.example.app",
+            "integrity_token": "t",
+            "bit_first": True,
+            "bit_second": False,
+            "bit_third": False,
+        },
+    ),
+    (
+        "create_game_achievement",
+        {"application_id": "1", "name": {"en-US": "A"}, "description": {"en-US": "B"}},
+    ),
+    ("update_game_achievement", {"achievement_id": "a", "point_value": 10}),
+    ("delete_game_achievement", {"achievement_id": "a"}),
+    ("create_game_leaderboard", {"application_id": "1", "name": {"en-US": "A"}}),
+    ("update_game_leaderboard", {"leaderboard_id": "l", "score_order": "SMALLER_IS_BETTER"}),
+    ("delete_game_leaderboard", {"leaderboard_id": "l"}),
+    ("appdist_upload_release", {"app_id": "1:1:android:a", "file_path": "app.apk"}),
+    (
+        "appdist_distribute_release",
+        {"app_id": "1:1:android:a", "release_id": "r", "tester_emails": ["a@example.com"]},
+    ),
+    ("appdist_update_release_notes", {"app_id": "1:1:android:a", "release_id": "r", "text": "x"}),
+    ("appdist_delete_releases", {"app_id": "1:1:android:a", "release_ids": ["r"]}),
+    ("appdist_add_testers", {"project_number": "1", "emails": ["a@example.com"]}),
+    ("appdist_remove_testers", {"project_number": "1", "emails": ["a@example.com"]}),
+    ("appdist_create_group", {"project_number": "1", "alias": "qa", "display_name": "QA"}),
+    ("appdist_delete_group", {"project_number": "1", "alias": "qa"}),
+    (
+        "appdist_add_group_members",
+        {"project_number": "1", "alias": "qa", "emails": ["a@example.com"]},
+    ),
+    (
+        "appdist_remove_group_members",
+        {"project_number": "1", "alias": "qa", "emails": ["a@example.com"]},
+    ),
+    (
+        "testlab_run_test",
+        {
+            "project_id": "p",
+            "app_gcs_path": "gs://b/app.apk",
+            "devices": [],
+            "results_gcs_path": "gs://b/r/",
+        },
+    ),
+    ("testlab_cancel_test", {"project_id": "p", "matrix_id": "m"}),
 ]
 
 
@@ -608,6 +677,13 @@ def test_write_tool_blocked_in_read_only(monkeypatch, tool_name, kwargs):
     monkeypatch.setattr(server, "get_admob_client_from_context", mock_ctx)
     monkeypatch.setattr(server, "get_bigquery_client_from_context", mock_ctx)
     monkeypatch.setattr(server, "get_remote_config_client_from_context", mock_ctx)
+    for getter in (
+        "get_integrity_client_from_context",
+        "get_games_client_from_context",
+        "get_app_distribution_client_from_context",
+        "get_test_lab_client_from_context",
+    ):
+        monkeypatch.setattr(server, getter, mock_ctx)
 
     result = getattr(server, tool_name)(**kwargs)
 

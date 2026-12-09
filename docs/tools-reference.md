@@ -106,6 +106,70 @@ They need the role **Firebase Remote Config Admin** (**Viewer** for reading only
 | `update_remote_config` | Change values and publish. The first call has Google check them and shows old and new values; the second needs its `confirm_token` |
 | `rollback_remote_config` | Publish an older version again; needs a `confirm_token` |
 
+## Play Integrity Tools
+
+The service account must belong to the Cloud project linked to the app in Play Console, with
+the Play Integrity API enabled.
+
+| Tool | Description |
+|---|---|
+| `decode_integrity_token` | Decode an Android integrity token and return the verdicts. Changes nothing |
+| `decode_pc_integrity_token` | Decode a token from Google Play Games for PC |
+| `write_device_recall` | Store the three recall bits for a device; needs a `confirm_token`. Early access partners only |
+
+## Play Games Services Tools
+
+`application_id` is the Play Games Services project ID, not the package name. Changes are drafts
+until published in Play Console.
+
+| Tool | Description |
+|---|---|
+| `list_game_achievements` | Achievements of the game, draft and published |
+| `get_game_achievement` | One achievement |
+| `create_game_achievement` | Standard or incremental; names and descriptions per language; points a multiple of 5 |
+| `update_game_achievement` | Change the given fields of the draft only |
+| `delete_game_achievement` | Delete an unpublished achievement; needs a `confirm_token` |
+| `list_game_leaderboards` | Leaderboards of the game, draft and published |
+| `get_game_leaderboard` | One leaderboard |
+| `create_game_leaderboard` | Score order, format (numeric, time, currency), limits |
+| `update_game_leaderboard` | Change the given fields of the draft only |
+| `delete_game_leaderboard` | Delete an unpublished leaderboard; needs a `confirm_token` |
+
+## Firebase App Distribution Tools
+
+They need the role **Firebase App Distribution Admin**. `app_id` is the Firebase app ID,
+`project_number` the digits after `1:` in it.
+
+| Tool | Description |
+|---|---|
+| `appdist_list_releases` | Releases, newest first |
+| `appdist_upload_release` | Upload an APK/AAB, follow processing up to 5 minutes, then optionally set notes and invite testers or groups |
+| `appdist_get_upload_status` | Check an upload that was still processing |
+| `appdist_distribute_release` | Give testers or groups access; testers get an e-mail |
+| `appdist_update_release_notes` | Replace the notes |
+| `appdist_delete_releases` | Delete up to 100 releases; needs a `confirm_token` |
+| `appdist_list_feedback` | Tester feedback of a release |
+| `appdist_list_testers` | Testers and their groups |
+| `appdist_add_testers` | Add up to 999 testers |
+| `appdist_remove_testers` | Remove testers; needs a `confirm_token` |
+| `appdist_list_groups` | Groups with tester and release counts |
+| `appdist_create_group` | Create a group |
+| `appdist_delete_group` | Delete a group (its testers stay); needs a `confirm_token` |
+| `appdist_add_group_members` | Add testers to a group, creating missing ones |
+| `appdist_remove_group_members` | Remove testers from a group |
+
+## Firebase Test Lab Tools
+
+They need **Firebase Test Lab Admin** and access to the Cloud Storage bucket. Files must be in
+Cloud Storage already.
+
+| Tool | Description |
+|---|---|
+| `testlab_list_devices` | Models and their Android versions |
+| `testlab_run_test` | Robo or instrumentation test on 1-50 devices; billed, so it needs a `confirm_token` |
+| `testlab_get_test` | State, outcome per device, results link |
+| `testlab_cancel_test` | Cancel unfinished devices |
+
 ## AdMob Tools
 
 They need `play-store-mcp admob-login` once, not the service account. The tools that create or

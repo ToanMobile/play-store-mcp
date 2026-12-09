@@ -137,9 +137,10 @@ else:
    layer but must not be the *only* gate.
 3. **Network isolation**: Run the server in a private network or use VPN
 4. **Credential rotation**: Regularly rotate service account keys and the admin token.
-   A successful `POST /credentials` replaces *every* cached client (Publisher, Crashlytics,
-   Vitals/Reporting, BigQuery, Analytics), so no client keeps serving requests with the
-   rotated-out key.
+   A successful `POST /credentials` replaces *every* cached service-account client
+   (Publisher, Crashlytics, Vitals/Reporting, BigQuery, Analytics, Remote Config, reports,
+   Play Integrity, Play Games Services, App Distribution, Test Lab), so no client keeps
+   serving requests with the rotated-out key.
 5. **Audit logging**: Monitor credential update requests. Note that server logs deliberately
    omit traceback locals — the credential-loading frames hold the parsed service account, so
    rendering them would write `private_key` into the log stream.

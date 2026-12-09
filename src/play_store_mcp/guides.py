@@ -27,6 +27,10 @@ API, only in the monthly bulk reports: run `check_reports_access`, then `get_sta
 - Ad revenue, impressions, eCPM and mediation: `admob_report`. Needs the operator's own AdMob \
 sign-in. Earnings are estimates.
 - Feature switches and values that the app fetches: `get_remote_config`.
+- Play Integrity verdicts of a token the app sent: `decode_integrity_token`.
+- Achievements and leaderboards of a game: `list_game_achievements`, `list_game_leaderboards`.
+- Pre-release builds for testers: `appdist_list_releases`, `appdist_upload_release`.
+- Device tests: `testlab_list_devices`, then `testlab_run_test` and `testlab_get_test`.
 - Other developers' apps: `get_public_listing`, `list_public_developer_apps` and \
 `browse_public_category` read public store pages. They are off unless the operator enabled them. \
 Search results, keyword ranks and top charts are not available.

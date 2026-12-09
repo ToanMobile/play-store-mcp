@@ -32,6 +32,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `list_one_time_products` leaves out regional prices and translations unless
 > `include_details` is set.
 
+### Added (fork) — subscription plan transitions, Play Integrity, Play Games, App Distribution, Test Lab
+- `schedule_subscription_plan_transition`, `cancel_subscription_plan_transition`,
+  `activate_subscription_offer_targeting` and `deactivate_subscription_offer_targeting`: the
+  four subscriptionsv2 methods Google added in December 2026. A definite transition cannot be
+  undone and needs a `confirm_token`.
+- Play Integrity: `decode_integrity_token`, `decode_pc_integrity_token`, `write_device_recall`.
+- Play Games Services configuration: list, read, create, change and delete achievements and
+  leaderboards. Deleting needs a `confirm_token`.
+- Firebase App Distribution: upload builds, notes, distribution, releases, feedback, testers
+  and groups. Removing testers and deleting releases or groups need a `confirm_token`. Over
+  HTTP an upload reads only from `PLAY_STORE_MCP_UPLOAD_DIR`.
+- Firebase Test Lab: device catalog, run a Robo or instrumentation test (billed, so it needs a
+  `confirm_token`), read and cancel it.
+- The opt-in failure log removes e-mail addresses from arguments, as it removes tokens.
+
 ### Fixed (fork) — Play tools hid data or sent the wrong thing
 - `update_rollout` to 100% failed when the track still had the previous full release,
   because Google refuses two completed releases. The new release now replaces it.

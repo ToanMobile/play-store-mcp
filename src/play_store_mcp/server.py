@@ -14,6 +14,7 @@ import re
 import secrets
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
@@ -32,17 +33,21 @@ from play_store_mcp import (
     admob_auth,
     admob_writes,
     api_get,
+    app_distribution_client,
     aso,
     confirmation,
     doctor,
     failure_log,
+    games_client,
     guides,
     public_store,
     remote_config_client,
+    test_lab_client,
 )
 from play_store_mcp._version import __version__
 from play_store_mcp.admob_client import AdmobClient
 from play_store_mcp.analytics_client import AnalyticsDataClient
+from play_store_mcp.app_distribution_client import AppDistributionClient
 from play_store_mcp.bigquery_client import BigQueryClient
 from play_store_mcp.client import (
     PlayStoreClient,
@@ -60,7 +65,9 @@ from play_store_mcp.default_package import (
     configured_package,
     default_package,
 )
+from play_store_mcp.games_client import GamesClient
 from play_store_mcp.gcs_reports_client import BUCKET_ENV, GcsReportsClient, listing_warning
+from play_store_mcp.integrity_client import IntegrityClient
 from play_store_mcp.remote_config_client import RemoteConfigClient
 from play_store_mcp.reporting_client import (
     DEFAULT_MAX_ROWS,
@@ -70,6 +77,7 @@ from play_store_mcp.reporting_client import (
     _parse_reporting_rows,
 )
 from play_store_mcp.review_notice import ReviewNoticeMiddleware
+from play_store_mcp.test_lab_client import Device, TestLabClient
 from play_store_mcp.text_safety import UNTRUSTED_CONTENT_NOTE, clean_json
 
 # Configure structured logging to stderr (stdout is reserved for MCP JSON-RPC)
@@ -237,6 +245,50 @@ def get_remote_config_client_from_context() -> RemoteConfigClient:
     return client
 
 
+_NEW_API_CLIENTS: dict[str, type[Any]] = {
+    "integrity_client": IntegrityClient,
+    "games_client": GamesClient,
+    "app_distribution_client": AppDistributionClient,
+    "test_lab_client": TestLabClient,
+}
+
+
+def _api_client(key: str) -> Any:
+    """The client for ``key``: per-request credentials first, else the shared one."""
+    per_request = _credentials_from_request_headers()
+    if per_request is not None:
+        return _NEW_API_CLIENTS[key](credentials_json=per_request)
+    client = _shared_state.get(key)  # type: ignore[misc]
+    if client is None:
+        client = _NEW_API_CLIENTS[key]()
+        _shared_state[key] = client  # type: ignore[literal-required]
+    return client
+
+
+def get_integrity_client_from_context() -> IntegrityClient:
+    """Resolve an IntegrityClient (Play Integrity API) for the current request."""
+    client: IntegrityClient = _api_client("integrity_client")
+    return client
+
+
+def get_games_client_from_context() -> GamesClient:
+    """Resolve a GamesClient (Play Games Services configuration) for the current request."""
+    client: GamesClient = _api_client("games_client")
+    return client
+
+
+def get_app_distribution_client_from_context() -> AppDistributionClient:
+    """Resolve an AppDistributionClient (Firebase App Distribution) for the current request."""
+    client: AppDistributionClient = _api_client("app_distribution_client")
+    return client
+
+
+def get_test_lab_client_from_context() -> TestLabClient:
+    """Resolve a TestLabClient (Firebase Test Lab) for the current request."""
+    client: TestLabClient = _api_client("test_lab_client")
+    return client
+
+
 def get_analytics_client_from_context() -> AnalyticsDataClient:
     """Resolve an AnalyticsDataClient (GA4 aggregated reports) for the current request.
 
@@ -314,6 +366,10 @@ class AppState(TypedDict):
     analytics_client: AnalyticsDataClient | None
     gcs_reports_client: GcsReportsClient | None
     admob_client: AdmobClient | None
+    integrity_client: IntegrityClient | None
+    games_client: GamesClient | None
+    app_distribution_client: AppDistributionClient | None
+    test_lab_client: TestLabClient | None
 
 
 # Shared fallback client, used when a request carries no per-request
@@ -330,6 +386,10 @@ _shared_state: AppState = {
     "analytics_client": None,
     "gcs_reports_client": None,
     "admob_client": None,
+    "integrity_client": None,
+    "games_client": None,
+    "app_distribution_client": None,
+    "test_lab_client": None,
 }
 
 # Recommended minimum length for PLAY_STORE_MCP_ADMIN_TOKEN, below which
@@ -2397,6 +2457,159 @@ def revoke_subscription_purchase(
     )
 
     return result.model_dump()
+
+
+def _utc_time(value: str, field: str) -> str:
+    """An RFC 3339 time with a zone, as UTC ``...Z``."""
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        parsed = None
+    if parsed is None or parsed.tzinfo is None:
+        raise PlayStoreClientError(
+            f"{field} must be a time with its zone, like 2027-01-31T00:00:00Z"
+        )
+    return parsed.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def schedule_subscription_plan_transition(
+    package_name: str,
+    purchase_token: str,
+    product_id: str,
+    earliest_transition_time: str,
+    mode: Literal["tentative", "definite"] = "tentative",
+    etag: str = "",
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Schedule a subscriber's move to the new plan of a subscription, at a renewal.
+
+    The move happens at the first renewal on or after earliest_transition_time. Which
+    plan it moves to is the transition target of the subscriber's base plan, set in
+    Play Console (or in the base plan's transitionTargetConfig), not here.
+    "tentative" can be undone with cancel_subscription_plan_transition until it
+    happens. "definite" cannot be undone, so it needs two calls: the first changes
+    nothing and returns the purchase's current line item and a confirm_token; call
+    again with the token only if the user agrees.
+
+    Args:
+        package_name: App package name
+        purchase_token: The purchase token from the client app
+        product_id: The subscription product of the purchase that moves
+        earliest_transition_time: RFC 3339 time with zone, e.g. 2027-01-31T00:00:00Z
+        mode: "tentative" (default, can be cancelled) or "definite"
+        etag: From get_subscription_status; Google refuses if the purchase changed since
+        confirm_token: Token from the first call of a definite move, valid once for 10 minutes
+
+    Returns:
+        Result with success, and planTransitionDetails in details: target product, base
+        plan, offer, price, state and expected time
+    """
+    if blocked := _read_only_block("schedule_subscription_plan_transition"):
+        return blocked
+
+    def _schedule() -> dict[str, Any]:
+        when = _utc_time(earliest_transition_time, "earliest_transition_time")
+        client = get_client_from_context()
+        if mode == "definite":
+            status = client.get_subscription_purchase(
+                package_name=package_name, subscription_id=product_id, token=purchase_token
+            )
+            items = [i for i in status.line_items if i.get("productId") == product_id]
+            if not items:
+                return {
+                    "error": (
+                        f"The purchase has no item {product_id[:80]!r}. Items: "
+                        + ", ".join(str(i.get("productId")) for i in status.line_items)
+                    )
+                }
+            subject = {
+                "package_name": package_name,
+                "purchase_token": purchase_token,
+                "product_id": product_id,
+                "earliest_transition_time": when,
+                "etag": etag,
+                # A token from before the purchase changed is refused.
+                "purchase_etag": status.etag,
+            }
+            preview = {
+                "mode": "definite: cannot be undone",
+                "product_id": product_id,
+                "earliest_transition_time": when,
+                "subscription_state": status.subscription_state,
+                "current_items": clean_json(items),
+            }
+            pending = _confirm(
+                "schedule_subscription_plan_transition", subject, confirm_token, lambda: preview
+            )
+            if pending is not None:
+                return pending
+        result = client.schedule_subscription_plan_transition(
+            package_name, purchase_token, product_id, when, definite=mode == "definite", etag=etag
+        )
+        return result.model_dump()
+
+    return _report_errors(_schedule)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def cancel_subscription_plan_transition(
+    package_name: str, purchase_token: str, product_id: str, etag: str = ""
+) -> dict[str, Any]:
+    """Cancel a tentative plan transition that has not happened yet.
+
+    Args:
+        package_name: App package name
+        purchase_token: The purchase token from the client app
+        product_id: The subscription product whose transition is cancelled
+        etag: From get_subscription_status; Google refuses if the purchase changed since
+    """
+    if blocked := _read_only_block("cancel_subscription_plan_transition"):
+        return blocked
+    client = get_client_from_context()
+    return client.cancel_subscription_plan_transition(
+        package_name, purchase_token, product_id, etag
+    ).model_dump()
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def activate_subscription_offer_targeting(
+    package_name: str, purchase_token: str, offer_id: str
+) -> dict[str, Any]:
+    """Make this subscriber eligible for a discounted offer of their base plan.
+
+    Undo with deactivate_subscription_offer_targeting.
+
+    Args:
+        package_name: App package name
+        purchase_token: The purchase token from the client app
+        offer_id: The discounted offer (list_subscription_offers)
+    """
+    if blocked := _read_only_block("activate_subscription_offer_targeting"):
+        return blocked
+    client = get_client_from_context()
+    return client.set_subscription_offer_targeting(
+        package_name, purchase_token, offer_id, active=True
+    ).model_dump()
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def deactivate_subscription_offer_targeting(
+    package_name: str, purchase_token: str, offer_id: str
+) -> dict[str, Any]:
+    """Stop targeting a discounted offer at this subscriber.
+
+    Args:
+        package_name: App package name
+        purchase_token: The purchase token from the client app
+        offer_id: The discounted offer
+    """
+    if blocked := _read_only_block("deactivate_subscription_offer_targeting"):
+        return blocked
+    client = get_client_from_context()
+    return client.set_subscription_offer_targeting(
+        package_name, purchase_token, offer_id, active=False
+    ).model_dump()
 
 
 @mcp.tool(annotations=_READ_TOOL)
@@ -6023,6 +6236,861 @@ def rollback_remote_config(
 
 
 # =============================================================================
+# Play Integrity API
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def decode_integrity_token(package_name: str, integrity_token: str) -> dict[str, Any]:
+    """Decode a Play Integrity token from the app on Google's server, and show the verdicts.
+
+    Changes nothing. The Cloud project of the server's service account must be the one
+    linked to the app in Play Console (Test and release > App integrity), with the
+    Play Integrity API enabled. The token itself is not returned or logged.
+
+    Args:
+        package_name: App package name the token was requested for
+        integrity_token: The token the app received from the Play Integrity API
+
+    Returns:
+        requestDetails (nonce or request hash, time), appIntegrity (recognized app?),
+        deviceIntegrity (verdicts, recall bits), accountDetails (licensed?),
+        environmentDetails, testingDetails
+    """
+    return _report_errors(
+        lambda: {
+            "payload": get_integrity_client_from_context().decode(package_name, integrity_token)
+        }
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def decode_pc_integrity_token(package_name: str, integrity_token: str) -> dict[str, Any]:
+    """Decode a Play Integrity token from Google Play Games for PC. Changes nothing.
+
+    Args:
+        package_name: App package name the token was requested for
+        integrity_token: The token the game received on PC
+    """
+    return _report_errors(
+        lambda: {
+            "payload": get_integrity_client_from_context().decode(
+                package_name, integrity_token, pc=True
+            )
+        }
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def write_device_recall(
+    package_name: str,
+    integrity_token: str,
+    bit_first: bool,
+    bit_second: bool,
+    bit_third: bool,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Store the three device recall bits for the device a Play Integrity token came from.
+
+    The bits stay with that device for this app, also after a reinstall or a reset,
+    until they are written again; the app reads them in later verdicts. What each bit
+    means is up to the app (for example "used a free trial"). Google offers this method
+    only to Play partners in its early access program; others get a refusal. Two calls
+    are needed:
+    the first changes nothing and returns a confirm_token; call again with it only if
+    the user agrees.
+
+    Args:
+        package_name: App package name
+        integrity_token: A recent token from that device (Play Integrity API)
+        bit_first: New value of the first bit
+        bit_second: New value of the second bit
+        bit_third: New value of the third bit
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("write_device_recall"):
+        return blocked
+
+    def _write() -> dict[str, Any]:
+        bits = (bit_first, bit_second, bit_third)
+        preview = {"package_name": package_name, "new_values": list(bits)}
+        pending = _confirm(
+            "write_device_recall",
+            {**preview, "integrity_token": integrity_token},
+            confirm_token,
+            lambda: preview,
+        )
+        if pending is not None:
+            return pending
+        get_integrity_client_from_context().write_recall(package_name, integrity_token, bits)
+        return {"success": True, **preview}
+
+    return _report_errors(_write)
+
+
+# =============================================================================
+# Play Games Services: achievements and leaderboards (configuration)
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_game_achievements(application_id: str, max_results: int = 200) -> dict[str, Any]:
+    """List the achievements of a Play Games Services project, draft and published.
+
+    Args:
+        application_id: Play Games Services project ID (a number, not the package name)
+        max_results: 1-10000 (default 200); `truncated` says if there are more
+    """
+    return _report_errors(
+        lambda: get_games_client_from_context().list("achievement", application_id, max_results)
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_game_achievement(achievement_id: str) -> dict[str, Any]:
+    """Read one achievement: type, state, points, names and descriptions per language.
+
+    Args:
+        achievement_id: From list_game_achievements
+    """
+    return _report_errors(
+        lambda: clean_json(get_games_client_from_context().get("achievement", achievement_id))
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def create_game_achievement(
+    application_id: str,
+    name: dict[str, str],
+    description: dict[str, str],
+    achievement_type: Literal["STANDARD", "INCREMENTAL"] = "STANDARD",
+    initial_state: Literal["REVEALED", "HIDDEN"] = "REVEALED",
+    point_value: int = 5,
+    steps_to_unlock: int | None = None,
+) -> dict[str, Any]:
+    """Create an achievement as a draft. Players see it after the game's changes are
+    published in Play Console.
+
+    Args:
+        application_id: Play Games Services project ID (a number, not the package name)
+        name: Name per language, e.g. {"en-US": "First win", "vi": "Thắng trận đầu"}
+        description: Description per language, same languages as name
+        achievement_type: STANDARD, or INCREMENTAL (needs steps_to_unlock)
+        initial_state: REVEALED or HIDDEN
+        point_value: Multiple of 5, 0-1000 (the game has 1000 points in all)
+        steps_to_unlock: Only for INCREMENTAL, at least 2
+    """
+    if blocked := _read_only_block("create_game_achievement"):
+        return blocked
+
+    def _create() -> dict[str, Any]:
+        body = games_client.achievement_body(
+            name=name,
+            description=description,
+            achievement_type=achievement_type,
+            initial_state=initial_state,
+            point_value=point_value,
+            steps_to_unlock=steps_to_unlock,
+        )
+        created = get_games_client_from_context().insert("achievement", application_id, body)
+        return {"success": True, "achievement": created}
+
+    return _report_errors(_create)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def update_game_achievement(
+    achievement_id: str,
+    name: dict[str, str] | None = None,
+    description: dict[str, str] | None = None,
+    initial_state: Literal["REVEALED", "HIDDEN"] | None = None,
+    point_value: int | None = None,
+    steps_to_unlock: int | None = None,
+) -> dict[str, Any]:
+    """Change the draft of an achievement. Only the given fields change.
+
+    A given name or description replaces all its languages: include every language
+    that should stay.
+
+    Args:
+        achievement_id: From list_game_achievements
+        name: New name per language
+        description: New description per language
+        initial_state: REVEALED or HIDDEN
+        point_value: Multiple of 5, 0-1000
+        steps_to_unlock: Only for an INCREMENTAL achievement
+    """
+    if blocked := _read_only_block("update_game_achievement"):
+        return blocked
+
+    def _update() -> dict[str, Any]:
+        client = get_games_client_from_context()
+        current = client.get("achievement", achievement_id)
+        body = games_client.changed_achievement(
+            current,
+            name=name,
+            description=description,
+            initial_state=initial_state,
+            point_value=point_value,
+            steps_to_unlock=steps_to_unlock,
+        )
+        return {"success": True, "achievement": client.update("achievement", achievement_id, body)}
+
+    return _report_errors(_update)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def delete_game_achievement(
+    achievement_id: str, confirm_token: str | None = None
+) -> dict[str, Any]:
+    """Delete an achievement. Two calls are needed.
+
+    Google only deletes an achievement that was never published. The first call
+    changes nothing and shows the achievement and a confirm_token; call again with it
+    only if the user agrees.
+
+    Args:
+        achievement_id: From list_game_achievements
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("delete_game_achievement"):
+        return blocked
+    return _report_errors(lambda: _delete_game_item("achievement", achievement_id, confirm_token))
+
+
+def _delete_game_item(
+    kind: games_client.Kind, item_id: str, confirm_token: str | None
+) -> dict[str, Any]:
+    client = get_games_client_from_context()
+    current = clean_json(client.get(kind, item_id))
+    operation = f"delete_game_{kind}"
+    pending = _confirm(operation, current, confirm_token, lambda: {kind: current})
+    if pending is not None:
+        return pending
+    client.delete(kind, item_id)
+    return {"success": True, "deleted": item_id}
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def list_game_leaderboards(application_id: str, max_results: int = 200) -> dict[str, Any]:
+    """List the leaderboards of a Play Games Services project, draft and published.
+
+    Args:
+        application_id: Play Games Services project ID (a number, not the package name)
+        max_results: 1-10000 (default 200); `truncated` says if there are more
+    """
+    return _report_errors(
+        lambda: get_games_client_from_context().list("leaderboard", application_id, max_results)
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def get_game_leaderboard(leaderboard_id: str) -> dict[str, Any]:
+    """Read one leaderboard: names, score order, format and limits.
+
+    Args:
+        leaderboard_id: From list_game_leaderboards
+    """
+    return _report_errors(
+        lambda: clean_json(get_games_client_from_context().get("leaderboard", leaderboard_id))
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def create_game_leaderboard(
+    application_id: str,
+    name: dict[str, str],
+    score_order: Literal["LARGER_IS_BETTER", "SMALLER_IS_BETTER"] = "LARGER_IS_BETTER",
+    score_format: Literal["NUMERIC", "TIME_DURATION", "CURRENCY"] = "NUMERIC",
+    decimal_places: int | None = None,
+    currency_code: str | None = None,
+    score_min: int | None = None,
+    score_max: int | None = None,
+) -> dict[str, Any]:
+    """Create a leaderboard as a draft. Players see it after the game's changes are
+    published in Play Console.
+
+    Args:
+        application_id: Play Games Services project ID (a number, not the package name)
+        name: Name per language, e.g. {"en-US": "High scores"}
+        score_order: LARGER_IS_BETTER or SMALLER_IS_BETTER
+        score_format: NUMERIC, TIME_DURATION (milliseconds) or CURRENCY (micros)
+        decimal_places: Only for NUMERIC, 0-9
+        currency_code: Only and always for CURRENCY, e.g. "USD"
+        score_min: Lowest score accepted
+        score_max: Highest score accepted
+    """
+    if blocked := _read_only_block("create_game_leaderboard"):
+        return blocked
+
+    def _create() -> dict[str, Any]:
+        body = games_client.leaderboard_body(
+            name=name,
+            score_order=score_order,
+            format_=games_client.score_format(score_format, decimal_places, currency_code),
+            score_min=score_min,
+            score_max=score_max,
+        )
+        created = get_games_client_from_context().insert("leaderboard", application_id, body)
+        return {"success": True, "leaderboard": created}
+
+    return _report_errors(_create)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def update_game_leaderboard(
+    leaderboard_id: str,
+    name: dict[str, str] | None = None,
+    score_order: Literal["LARGER_IS_BETTER", "SMALLER_IS_BETTER"] | None = None,
+    score_format: Literal["NUMERIC", "TIME_DURATION", "CURRENCY"] | None = None,
+    decimal_places: int | None = None,
+    currency_code: str | None = None,
+    score_min: int | None = None,
+    score_max: int | None = None,
+) -> dict[str, Any]:
+    """Change the draft of a leaderboard. Only the given fields change.
+
+    A given name replaces all its languages: include every language that should stay.
+    decimal_places and currency_code go with score_format.
+
+    Args:
+        leaderboard_id: From list_game_leaderboards
+        name: New name per language
+        score_order: LARGER_IS_BETTER or SMALLER_IS_BETTER
+        score_format: NUMERIC, TIME_DURATION or CURRENCY
+        decimal_places: Only for NUMERIC, 0-9
+        currency_code: Only and always for CURRENCY
+        score_min: Lowest score accepted
+        score_max: Highest score accepted
+    """
+    if blocked := _read_only_block("update_game_leaderboard"):
+        return blocked
+
+    def _update() -> dict[str, Any]:
+        if score_format is None and (decimal_places is not None or currency_code is not None):
+            return {"error": "decimal_places and currency_code need score_format"}
+        client = get_games_client_from_context()
+        current = client.get("leaderboard", leaderboard_id)
+        body = games_client.changed_leaderboard(
+            current,
+            name=name,
+            score_order=score_order,
+            format_=None
+            if score_format is None
+            else games_client.score_format(score_format, decimal_places, currency_code),
+            score_min=score_min,
+            score_max=score_max,
+        )
+        return {"success": True, "leaderboard": client.update("leaderboard", leaderboard_id, body)}
+
+    return _report_errors(_update)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def delete_game_leaderboard(
+    leaderboard_id: str, confirm_token: str | None = None
+) -> dict[str, Any]:
+    """Delete a leaderboard. Two calls are needed.
+
+    Google only deletes a leaderboard that was never published. The first call
+    changes nothing and shows the leaderboard and a confirm_token; call again with it
+    only if the user agrees.
+
+    Args:
+        leaderboard_id: From list_game_leaderboards
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("delete_game_leaderboard"):
+        return blocked
+    return _report_errors(lambda: _delete_game_item("leaderboard", leaderboard_id, confirm_token))
+
+
+# =============================================================================
+# Firebase App Distribution
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def appdist_list_releases(app_id: str, max_results: int = 25) -> dict[str, Any]:
+    """List the App Distribution releases of an app, newest first.
+
+    Args:
+        app_id: Firebase app ID, like 1:1234567890:android:0a1b2c3d4e5f
+        max_results: 1-1000 (default 25)
+
+    Returns:
+        releases with release_id, displayVersion, buildVersion, createTime, releaseNotes,
+        tester counts, testingUri and firebaseConsoleUri
+    """
+    return _report_errors(
+        lambda: get_app_distribution_client_from_context().list_releases(app_id, max_results)
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_upload_release(
+    app_id: str,
+    file_path: str,
+    release_notes: str | None = None,
+    tester_emails: list[str] | None = None,
+    group_aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    """Upload an APK or AAB to Firebase App Distribution, optionally with notes and testers.
+
+    Testers named here get an e-mail invitation. An AAB needs the app linked to Google
+    Play in Firebase. If Google is still processing the build after 5 minutes, the
+    result says so: notes and testers are then not set, use appdist_update_release_notes
+    and appdist_distribute_release once it is listed.
+
+    Args:
+        app_id: Firebase app ID, like 1:1234567890:android:0a1b2c3d4e5f
+        file_path: Path of the .apk or .aab on the machine that runs this server
+        release_notes: Text testers see
+        tester_emails: Testers to invite
+        group_aliases: Tester groups to give access (appdist_list_groups)
+    """
+    if blocked := _read_only_block("appdist_upload_release"):
+        return blocked
+
+    def _upload() -> dict[str, Any]:
+        testers = app_distribution_client.emails(tester_emails, required=False)
+        groups = app_distribution_client.aliases(group_aliases)
+        client = get_app_distribution_client_from_context()
+        result: dict[str, Any] = {"upload": client.upload(app_id, file_path)}
+        if not result["upload"]["done"]:
+            result["not_done"] = [
+                step
+                for step, wanted in (
+                    ("release_notes", release_notes),
+                    ("testers", testers or groups),
+                )
+                if wanted
+            ]
+            return result
+        release_id = result["upload"]["release"]["release_id"]
+        if release_notes is not None:
+            result["release"] = client.set_notes(app_id, release_id, release_notes)
+        if testers or groups:
+            client.distribute(app_id, release_id, testers, groups)
+            result["distributed_to"] = {"testers": len(testers), "groups": groups}
+        result["success"] = True
+        return result
+
+    return _report_errors(_upload)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def appdist_get_upload_status(operation: str) -> dict[str, Any]:
+    """Check an upload that appdist_upload_release left still processing.
+
+    Args:
+        operation: The `operation` name appdist_upload_release returned
+    """
+    return _report_errors(
+        lambda: get_app_distribution_client_from_context().upload_status(operation)
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_distribute_release(
+    app_id: str,
+    release_id: str,
+    tester_emails: list[str] | None = None,
+    group_aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    """Give testers or tester groups access to a release. Testers get an e-mail.
+
+    Args:
+        app_id: Firebase app ID, like 1:1234567890:android:0a1b2c3d4e5f
+        release_id: From appdist_list_releases
+        tester_emails: Testers to invite; new ones are created
+        group_aliases: Tester groups (appdist_list_groups)
+    """
+    if blocked := _read_only_block("appdist_distribute_release"):
+        return blocked
+
+    def _distribute() -> dict[str, Any]:
+        testers = app_distribution_client.emails(tester_emails, required=False)
+        groups = app_distribution_client.aliases(group_aliases)
+        get_app_distribution_client_from_context().distribute(app_id, release_id, testers, groups)
+        return {"success": True, "testers": len(testers), "groups": groups}
+
+    return _report_errors(_distribute)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_update_release_notes(app_id: str, release_id: str, text: str) -> dict[str, Any]:
+    """Replace the release notes testers see for a release.
+
+    Args:
+        app_id: Firebase app ID, like 1:1234567890:android:0a1b2c3d4e5f
+        release_id: From appdist_list_releases
+        text: The new release notes
+    """
+    if blocked := _read_only_block("appdist_update_release_notes"):
+        return blocked
+    return _report_errors(
+        lambda: {
+            "success": True,
+            "release": get_app_distribution_client_from_context().set_notes(
+                app_id, release_id, text
+            ),
+        }
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_delete_releases(
+    app_id: str, release_ids: list[str], confirm_token: str | None = None
+) -> dict[str, Any]:
+    """Delete App Distribution releases; testers can no longer install them. Two calls.
+
+    The first call changes nothing and shows the releases and a confirm_token; call
+    again with it only if the user agrees.
+
+    Args:
+        app_id: Firebase app ID, like 1:1234567890:android:0a1b2c3d4e5f
+        release_ids: 1-100 IDs from appdist_list_releases
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("appdist_delete_releases"):
+        return blocked
+
+    def _delete() -> dict[str, Any]:
+        client = get_app_distribution_client_from_context()
+        ids = list(dict.fromkeys(r.strip() for r in release_ids))
+        releases = [client.get_release(app_id, r) for r in ids]
+        preview = {
+            "app_id": app_id,
+            "releases": [
+                {
+                    key: release.get(key)
+                    for key in ("release_id", "displayVersion", "buildVersion", "createTime")
+                }
+                for release in releases
+            ],
+        }
+        pending = _confirm("appdist_delete_releases", preview, confirm_token, lambda: preview)
+        if pending is not None:
+            return pending
+        client.delete_releases(app_id, ids)
+        return {"success": True, "deleted": ids}
+
+    return _report_errors(_delete)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def appdist_list_feedback(app_id: str, release_id: str, max_results: int = 25) -> dict[str, Any]:
+    """List what testers reported for a release: text, tester, time, screenshot link.
+
+    Args:
+        app_id: Firebase app ID, like 1:1234567890:android:0a1b2c3d4e5f
+        release_id: From appdist_list_releases
+        max_results: 1-1000 (default 25)
+    """
+    return _report_errors(
+        lambda: {
+            **get_app_distribution_client_from_context().list_feedback(
+                app_id, release_id, max_results
+            ),
+            "note": UNTRUSTED_CONTENT_NOTE,
+        }
+    )
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def appdist_list_testers(project_number: str, max_results: int = 100) -> dict[str, Any]:
+    """List the App Distribution testers of a Firebase project, with their groups.
+
+    Args:
+        project_number: Firebase project number (the digits after "1:" in an app ID)
+        max_results: 1-1000 (default 100)
+    """
+    return _report_errors(
+        lambda: {
+            **get_app_distribution_client_from_context().list_testers(project_number, max_results),
+            "note": UNTRUSTED_CONTENT_NOTE,
+        }
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_add_testers(project_number: str, emails: list[str]) -> dict[str, Any]:
+    """Add testers to a Firebase project. They get access only through a release or group.
+
+    Args:
+        project_number: Firebase project number
+        emails: 1-999 e-mail addresses
+    """
+    if blocked := _read_only_block("appdist_add_testers"):
+        return blocked
+    return _report_errors(
+        lambda: {
+            "success": True,
+            **get_app_distribution_client_from_context().add_testers(
+                project_number, app_distribution_client.emails(emails)
+            ),
+        }
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_remove_testers(
+    project_number: str, emails: list[str], confirm_token: str | None = None
+) -> dict[str, Any]:
+    """Remove testers from a Firebase project: they lose access to every release. Two calls.
+
+    The first call changes nothing and returns a confirm_token; call again with it only
+    if the user agrees.
+
+    Args:
+        project_number: Firebase project number
+        emails: 1-999 e-mail addresses
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("appdist_remove_testers"):
+        return blocked
+
+    def _remove() -> dict[str, Any]:
+        addresses = app_distribution_client.emails(emails)
+        preview = {"project_number": project_number, "emails": addresses}
+        pending = _confirm("appdist_remove_testers", preview, confirm_token, lambda: preview)
+        if pending is not None:
+            return pending
+        removed = get_app_distribution_client_from_context().remove_testers(
+            project_number, addresses
+        )
+        return {"success": True, **removed}
+
+    return _report_errors(_remove)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def appdist_list_groups(project_number: str, max_results: int = 100) -> dict[str, Any]:
+    """List the tester groups of a Firebase project with tester and release counts.
+
+    Args:
+        project_number: Firebase project number
+        max_results: 1-1000 (default 100)
+    """
+    return _report_errors(
+        lambda: get_app_distribution_client_from_context().list_groups(project_number, max_results)
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_create_group(project_number: str, alias: str, display_name: str) -> dict[str, Any]:
+    """Create a tester group.
+
+    Args:
+        project_number: Firebase project number
+        alias: Group ID used by the other tools: lowercase letters, digits and "-"
+        display_name: Name shown in the Firebase console
+    """
+    if blocked := _read_only_block("appdist_create_group"):
+        return blocked
+    return _report_errors(
+        lambda: {
+            "success": True,
+            "group": get_app_distribution_client_from_context().create_group(
+                project_number, alias, display_name
+            ),
+        }
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_delete_group(
+    project_number: str, alias: str, confirm_token: str | None = None
+) -> dict[str, Any]:
+    """Delete a tester group; its testers lose the access they had through it. Two calls.
+
+    The testers themselves stay. The first call changes nothing and shows the group
+    and a confirm_token; call again with it only if the user agrees.
+
+    Args:
+        project_number: Firebase project number
+        alias: Group ID (appdist_list_groups)
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("appdist_delete_group"):
+        return blocked
+
+    def _delete() -> dict[str, Any]:
+        client = get_app_distribution_client_from_context()
+        group = client.get_group(project_number, alias)
+        pending = _confirm("appdist_delete_group", group, confirm_token, lambda: {"group": group})
+        if pending is not None:
+            return pending
+        client.delete_group(project_number, alias)
+        return {"success": True, "deleted": alias}
+
+    return _report_errors(_delete)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_add_group_members(
+    project_number: str, alias: str, emails: list[str], create_missing_testers: bool = True
+) -> dict[str, Any]:
+    """Add testers to a group: they get every release the group has access to.
+
+    Args:
+        project_number: Firebase project number
+        alias: Group ID (appdist_list_groups)
+        emails: 1-999 e-mail addresses
+        create_missing_testers: Add addresses that are not testers yet (default true)
+    """
+    if blocked := _read_only_block("appdist_add_group_members"):
+        return blocked
+
+    def _join() -> dict[str, Any]:
+        addresses = app_distribution_client.emails(emails)
+        get_app_distribution_client_from_context().join_group(
+            project_number, alias, addresses, create_missing=create_missing_testers
+        )
+        return {"success": True, "group": alias, "added": len(addresses)}
+
+    return _report_errors(_join)
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def appdist_remove_group_members(
+    project_number: str, alias: str, emails: list[str]
+) -> dict[str, Any]:
+    """Remove testers from a group; they stay testers of the project.
+
+    Args:
+        project_number: Firebase project number
+        alias: Group ID (appdist_list_groups)
+        emails: 1-999 e-mail addresses
+    """
+    if blocked := _read_only_block("appdist_remove_group_members"):
+        return blocked
+
+    def _leave() -> dict[str, Any]:
+        addresses = app_distribution_client.emails(emails)
+        get_app_distribution_client_from_context().leave_group(project_number, alias, addresses)
+        return {"success": True, "group": alias, "removed": len(addresses)}
+
+    return _report_errors(_leave)
+
+
+# =============================================================================
+# Firebase Test Lab
+# =============================================================================
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def testlab_list_devices(
+    project_id: str,
+    form_factor: Literal["PHONE", "TABLET", "WEARABLE", "TV", "AUTOMOTIVE", "DESKTOP", "XR"]
+    | None = None,
+    form: Literal["VIRTUAL", "PHYSICAL", "EMULATOR"] | None = None,
+    max_results: int = 100,
+) -> dict[str, Any]:
+    """List the Android devices Test Lab can run tests on, with their version ids.
+
+    Args:
+        project_id: Google Cloud / Firebase project id
+        form_factor: Only this kind of device
+        form: Only virtual or only physical devices (physical ones cost more)
+        max_results: 1-500 (default 100)
+    """
+    return _report_errors(
+        lambda: get_test_lab_client_from_context().devices(
+            project_id, form_factor, form, max_results
+        )
+    )
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def testlab_run_test(
+    project_id: str,
+    app_gcs_path: str,
+    devices: list[Device],
+    results_gcs_path: str,
+    test_type: Literal["robo", "instrumentation"] = "robo",
+    test_apk_gcs_path: str | None = None,
+    timeout_seconds: int = 900,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """Start a Firebase Test Lab test of an app on one or more devices. Two calls.
+
+    Test Lab bills device time beyond the free quota, more for physical devices. The
+    first call starts nothing: it shows the test and a confirm_token; call again with
+    it only if the user agrees. Follow the test with testlab_get_test.
+
+    Args:
+        project_id: Google Cloud / Firebase project id that runs and pays for the test
+        app_gcs_path: The app in Cloud Storage, gs://bucket/path/app.apk (or .aab)
+        devices: [{"model": "oriole", "version": "33", "locale": "en",
+            "orientation": "portrait"}], ids from testlab_list_devices
+        results_gcs_path: Cloud Storage folder for results, gs://bucket/folder/
+        test_type: "robo" (Google explores the app) or "instrumentation"
+        test_apk_gcs_path: The androidTest APK, only and always for instrumentation
+        timeout_seconds: Per device, 60-3600 (default 900)
+        confirm_token: Token from the first call, valid once for 10 minutes
+    """
+    if blocked := _read_only_block("testlab_run_test"):
+        return blocked
+
+    def _run() -> dict[str, Any]:
+        body = test_lab_client.matrix_body(
+            project_id,
+            test_type=test_type,
+            app_gcs_path=app_gcs_path,
+            test_apk_gcs_path=test_apk_gcs_path,
+            devices=devices,
+            results_gcs_path=results_gcs_path,
+            timeout_seconds=timeout_seconds,
+        )
+        preview = {
+            "project_id": project_id,
+            "test_type": test_type,
+            "devices": [device.model_dump() for device in devices],
+            "timeout_seconds_per_device": timeout_seconds,
+            "most_device_minutes": len(devices) * -(-timeout_seconds // 60),
+            "app": app_gcs_path,
+            "results": results_gcs_path,
+        }
+        pending = _confirm("testlab_run_test", body, confirm_token, lambda: preview)
+        if pending is not None:
+            return pending
+        return {"success": True, **get_test_lab_client_from_context().run(project_id, body)}
+
+    return _report_errors(_run)
+
+
+@mcp.tool(annotations=_READ_TOOL)
+def testlab_get_test(project_id: str, matrix_id: str) -> dict[str, Any]:
+    """Read the state and outcome of a Test Lab test, per device, with the results link.
+
+    Args:
+        project_id: Google Cloud / Firebase project id
+        matrix_id: From testlab_run_test
+    """
+    return _report_errors(lambda: get_test_lab_client_from_context().get(project_id, matrix_id))
+
+
+@mcp.tool(annotations=_WRITE_TOOL)
+def testlab_cancel_test(project_id: str, matrix_id: str) -> dict[str, Any]:
+    """Cancel the unfinished devices of a Test Lab test.
+
+    Args:
+        project_id: Google Cloud / Firebase project id
+        matrix_id: From testlab_run_test
+    """
+    if blocked := _read_only_block("testlab_cancel_test"):
+        return blocked
+    return _report_errors(
+        lambda: {
+            "success": True,
+            **get_test_lab_client_from_context().cancel(project_id, matrix_id),
+        }
+    )
+
+
+# =============================================================================
 # Google Analytics Data API tools (GA4 aggregated reports — server-side
 # rollups, distinct from BigQuery's raw per-event rows)
 # =============================================================================
@@ -6929,6 +7997,8 @@ async def update_credentials(request: Request) -> JSONResponse:
         _shared_state["remote_config_client"] = RemoteConfigClient(credentials_json=rotated)
         _shared_state["analytics_client"] = AnalyticsDataClient(credentials_json=rotated)
         _shared_state["gcs_reports_client"] = GcsReportsClient(credentials_json=rotated)
+        for key, client_class in _NEW_API_CLIENTS.items():
+            _shared_state[key] = client_class(credentials_json=rotated)  # type: ignore[literal-required]
         _shared_state["credentials_updated"] = True
 
         logger.info("Credentials updated successfully via HTTP endpoint")

@@ -62,6 +62,8 @@ _SECRET_MARKERS = (
     "privatekey",
     "accesskey",
     "authorization",
+    # Tester and user addresses are personal data, not needed to debug a failure.
+    "email",
 )
 _REDACTED = "[redacted]"
 # Code-mode's ``execute`` takes its program in this argument. The program holds

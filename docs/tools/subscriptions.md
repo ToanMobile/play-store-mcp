@@ -207,6 +207,31 @@ batch_update_subscriptions(
 
 ---
 
+## Plan Transitions and Offer Targeting
+
+These four tools act on one subscriber's purchase. Google added the methods in December
+2026, so the server builds the requests itself until google-api-python-client knows them.
+
+### schedule_subscription_plan_transition
+
+Moves the subscriber to the transition target of their base plan at the first renewal on or
+after `earliest_transition_time` (RFC 3339 with zone). The target is set in Play Console for
+the base plan. `mode="tentative"` (default) can be cancelled; `mode="definite"` cannot, so
+the first call returns a preview of the purchase's line item and a `confirm_token`, and the
+token is refused if the purchase changed in between. `etag` from `get_subscription_status`
+makes Google refuse a purchase that changed. The result has Google's
+`planTransitionDetails`; `get_subscription_status` shows them later in each line item's
+`autoRenewingPlan`.
+
+### cancel_subscription_plan_transition
+
+Cancels a tentative transition of `product_id` that has not happened yet.
+
+### activate_subscription_offer_targeting / deactivate_subscription_offer_targeting
+
+Make the subscriber eligible for a discounted offer (`offer_id`) of their base plan, or stop
+it.
+
 ## Subscription Base Plans
 
 Manage base plans within a subscription (`monetization.subscriptions.basePlans`).
